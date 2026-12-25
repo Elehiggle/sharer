@@ -1,12 +1,12 @@
 # Custom uploaders
 
-ShareR can upload to any HTTP or HTTPS endpoint that follows this small contract. Choose **Custom** under **Settings → Upload**, or configure it from the command line:
+ShareR can upload to any HTTP or HTTPS endpoint that follows this small contract. Choose **Your own server** under **Settings → Upload** and enter the **Server address**, or configure it from the command line:
 
 ```bash
 ShareR --init https://uploads.example/upload
 ```
 
-One optional request header can carry authentication:
+One optional request header can carry authentication. Its usual name, `Authorization`, is filled in; both the name and the value are needed. Enter them in the setup with **Send a header, such as an API key**, or later in **Settings**, **Upload**, with **Change…** beside **Key or token (header)**. On the command line:
 
 ```bash
 ShareR --init https://uploads.example/upload --header "Authorization: Bearer token"
@@ -20,11 +20,11 @@ Headers are bound to the endpoint where they were configured, including its sche
 
 ShareR sends an HTTP `POST` with the file in a multipart field named `file`. An explicit deletion lifetime is added as a `time` query parameter in exact seconds. Existing unrelated query parameters are preserved, and any existing `time` parameters are replaced.
 
-Custom lifetimes can range from 1 second to 1 week. Choose **No expiry** in the lifetime selector, or use `--time 0`, to omit the `time` parameter entirely (including any `time` already in the endpoint URL). This permits indefinite storage when the server supports it, but the server's retention policy may still delete uploads. ShareR cannot guarantee permanent storage.
+Custom lifetimes can range from 1 second to 1 week. Choose **Never** for **Ask the server to delete after**, or use `--time 0`, to omit the `time` parameter entirely (including any `time` already in the endpoint URL). This permits indefinite storage when the server supports it, but the server's retention policy may still delete uploads. ShareR cannot guarantee permanent storage.
 
-Saved lifetimes remain unchanged when upgrading. The initial default remains 1 day; no expiry is an explicit choice.
+Saved lifetimes remain unchanged when upgrading. The initial default remains 1 day; **Never** is an explicit choice.
 
-Uploads do not follow HTTP redirects. Configure the final upload endpoint directly. This applies to built-in providers as well as Custom uploaders.
+Uploads do not follow HTTP redirects. Configure the final upload endpoint directly. This applies to the built-in hosts as well as to your own server.
 
 ## Response
 
@@ -44,7 +44,9 @@ A successful upload returns JSON in this shape:
 
 `link` and `deleteLink` must be absolute HTTP or HTTPS URLs. `deleteLink` is a sensitive capability and should be impossible to guess. ShareR stores both links in local history.
 
-`expiresAt` can be omitted or empty when the server does not report an expiry. ShareR then displays that retention is managed by the server.
+`originalName` can be any text, and `size` any whole number of bytes. History keeps the name that the file has on your computer and the size of what was sent.
+
+`expiresAt` can be omitted or empty when the server does not report when the link expires. ShareR then shows no expiration.
 
 Response bodies larger than 64 KiB are rejected.
 

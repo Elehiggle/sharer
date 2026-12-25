@@ -3,13 +3,17 @@
 use std::{
     fmt,
     sync::{Arc, Condvar, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result};
-use core_graphics::window::{
-    create_window_list, kCGNullWindowID, kCGWindowListExcludeDesktopElements,
-    kCGWindowListOptionOnScreenOnly,
+use core_graphics::{
+    event::CGEvent,
+    event_source::{CGEventSource, CGEventSourceStateID},
+    window::{
+        create_window_list, kCGNullWindowID, kCGWindowListExcludeDesktopElements,
+        kCGWindowListOptionOnScreenOnly,
+    },
 };
 use image::RgbaImage;
 use num_traits::ToPrimitive as _;
@@ -22,8 +26,9 @@ use screencapturekit::{
 };
 
 use super::{
-    CaptureColorMode, CapturedScreen, DesktopBounds, DesktopRegion, WindowRegion,
-    bounded_selector_preview, encode_sdr_png, intersect_bounds, recording_frame_bytes, resize_rgba,
+    CaptureColorMode, CapturedScreen, DesktopBounds, DesktopRegion, Pointer, ScreenInUse,
+    WindowRegion, bounded_selector_preview, encode_sdr_png, intersect_bounds,
+    recording_frame_bytes, resize_rgba,
 };
 use crate::config::{CaptureResolution, ResizeQuality};
 use crate::upload::UploadPayload;
@@ -96,7 +101,7 @@ impl FrameMailbox {
         state
             .frame
             .clone()
-            .context("ScreenCaptureKit signalled without providing a frame")
+            .context("ScreenCaptureKit signaled without providing a frame")
     }
 }
 
@@ -109,45 +114,21 @@ pub struct RegionCapturer {
 }
 
 impl RegionCapturer {
-    /// Start a ScreenCaptureKit stream for the selected region.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the region does not fit a display or the stream cannot start.
-    pub fn new(region: DesktopRegion, capture_resolution: CaptureResolution) -> Result<Self> {
-        Self::start(region, capture_resolution, |_| Ok(()))
-    }
-
     /// Start a recording stream, checking physical dimensions before allocating frames.
+    ///
+    /// `shows_pointer` puts the mouse pointer into every frame.
+    /// The system knows the time between the frames itself, so `now` is not needed here.
     ///
     /// # Errors
     ///
     /// Returns an error when the physical frame exceeds the recording limit or capture fails.
-    pub fn new_for_recording(
+    pub fn new(
         region: DesktopRegion,
         capture_resolution: CaptureResolution,
+        shows_pointer: bool,
+        now: fn() -> Instant,
     ) -> Result<Self> {
-        Self::start(region, capture_resolution, |dimensions| {
-            recording_frame_bytes(dimensions).map(|_| ())
-        })
-    }
-
-    /// Return the newest available stream frame as tightly packed RGBA pixels.
-    pub fn capture_rgba(&self) -> Result<Vec<u8>> {
-        sample_buffer_rgba(self.mailbox.next_frame()?, self.width, self.height)
-    }
-
-    /// Return the physical pixel dimensions emitted by this capture source.
-    #[must_use]
-    pub const fn dimensions(&self) -> (u32, u32) {
-        (self.width, self.height)
-    }
-
-    fn start(
-        region: DesktopRegion,
-        capture_resolution: CaptureResolution,
-        validate_dimensions: fn((u32, u32)) -> Result<()>,
-    ) -> Result<Self> {
+        let _ = now;
         let prepared = prepare_display_containing(region)?;
         let (width, height) = match capture_resolution {
             CaptureResolution::Native => (
@@ -166,7 +147,7 @@ impl RegionCapturer {
             CaptureResolution::Logical => (region.width(), region.height()),
         };
 
-        validate_dimensions((width, height))?;
+        recording_frame_bytes((width, height))?;
         let local_x = region.x().saturating_sub(prepared.desktop_bounds.x);
         let local_y = region.y().saturating_sub(prepared.desktop_bounds.y);
         let source_rect = CGRect::new(
@@ -181,7 +162,7 @@ impl RegionCapturer {
             .with_source_rect(source_rect)
             .with_pixel_format(PixelFormat::BGRA)
             .with_capture_resolution_type(SCCaptureResolutionType::Best)
-            .with_shows_cursor(true)
+            .with_shows_cursor(shows_pointer)
             .with_queue_depth(2);
         let mailbox = Arc::new(FrameMailbox::default());
         let error_mailbox = Arc::clone(&mailbox);
@@ -216,6 +197,23 @@ impl RegionCapturer {
             height,
         })
     }
+
+    /// Return the newest available stream frame as tightly packed RGBA pixels.
+    ///
+    /// There always is one, but it can be the same as before.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the stream stops, sends nothing in time, or sends an invalid frame.
+    pub fn capture_rgba(&mut self) -> Result<Option<Vec<u8>>> {
+        sample_buffer_rgba(&self.mailbox.next_frame()?, self.width, self.height).map(Some)
+    }
+
+    /// Return the physical pixel dimensions emitted by this capture source.
+    #[must_use]
+    pub const fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
 }
 
 impl fmt::Debug for RegionCapturer {
@@ -235,14 +233,23 @@ impl Drop for RegionCapturer {
     }
 }
 
-pub(super) fn capture_primary(
+/// Where the pointer is, in points of the desktop.
+pub(super) fn pointer() -> Option<(i32, i32)> {
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState).ok()?;
+    let place = CGEvent::new(source).ok()?.location();
+
+    Some((place.x.floor().to_i32()?, place.y.floor().to_i32()?))
+}
+
+pub(super) fn capture_display(
+    screen: ScreenInUse,
     color_mode: CaptureColorMode,
     capture_resolution: CaptureResolution,
     resize_quality: ResizeQuality,
 ) -> Result<UploadPayload> {
     let _ = color_mode;
-    let prepared = prepare_primary_display()?;
-    let image = capture_image(&prepared)?;
+    let prepared = prepare_screen(screen)?;
+    let image = capture_image(&prepared, Pointer::Shown)?;
     let image = if capture_resolution == CaptureResolution::Logical {
         resize_rgba(
             &image,
@@ -257,78 +264,39 @@ pub(super) fn capture_primary(
     encode_sdr_png(image, "screenshot.png")
 }
 
-pub(super) fn capture_region_source(
-    color_mode: CaptureColorMode,
-    capture_resolution: CaptureResolution,
-    preview_pixel_budget: u64,
-) -> Result<CapturedScreen> {
-    let _ = color_mode;
-    let _ = capture_resolution;
+pub(super) fn capture_region_source(preview_pixel_budget: u64) -> Result<CapturedScreen> {
     let prepared = prepare_primary_display()?;
-    let preview = bounded_selector_preview(capture_image(&prepared)?, preview_pixel_budget);
+    let preview = bounded_selector_preview(
+        capture_image(&prepared, Pointer::Hidden)?,
+        preview_pixel_budget,
+    );
 
-    Ok(CapturedScreen {
+    Ok(CapturedScreen::new(
         preview,
-        desktop_bounds: prepared.desktop_bounds,
-        window_regions: prepared.window_regions,
-    })
+        None,
+        prepared.desktop_bounds,
+        prepared.window_regions,
+    ))
 }
 
-pub(super) fn capture_selected_region(
-    region: DesktopRegion,
-    capture_resolution: CaptureResolution,
-    resize_quality: ResizeQuality,
-) -> Result<UploadPayload> {
-    let capturer = RegionCapturer::new(region, capture_resolution)?;
-    let (width, height) = capturer.dimensions();
-    let pixels = capturer.capture_rgba()?;
-    let image = RgbaImage::from_raw(width, height, pixels)
-        .context("ScreenCaptureKit returned invalid region dimensions")?;
-    let image = if capture_resolution == CaptureResolution::Logical
-        && image.dimensions() != (region.width(), region.height())
-    {
-        resize_rgba(&image, region.width(), region.height(), resize_quality)
-    } else {
-        image
-    };
-
-    encode_sdr_png(image, "region.png")
+pub(super) fn windows_of(screen: ScreenInUse) -> Option<Vec<WindowRegion>> {
+    Some(prepare_screen(screen).ok()?.window_regions)
 }
 
-pub(super) fn active_window_title() -> Option<String> {
-    let own_pid = std::process::id();
-
-    SCShareableContent::create()
-        .with_on_screen_windows_only(true)
-        .with_exclude_desktop_windows(true)
-        .get()
-        .ok()?
-        .windows()
-        .into_iter()
-        .find(|window| {
-            window.is_active()
-                && window.window_layer() == 0
-                && window.owning_application().is_none_or(|application| {
-                    u32::try_from(application.process_id()).ok() != Some(own_pid)
-                })
-        })?
-        .title()
-}
-
-fn capture_image(prepared: &PreparedDisplay) -> Result<RgbaImage> {
+fn capture_image(prepared: &PreparedDisplay, pointer: Pointer) -> Result<RgbaImage> {
     let configuration = SCStreamConfiguration::new()
         .with_width(prepared.pixel_size.0)
         .with_height(prepared.pixel_size.1)
         .with_pixel_format(PixelFormat::BGRA)
         .with_capture_resolution_type(SCCaptureResolutionType::Best)
-        .with_shows_cursor(true);
+        .with_shows_cursor(pointer == Pointer::Shown);
     let image = SCScreenshotManager::capture_image(&prepared.filter, &configuration)
         .context("failed to capture the display with ScreenCaptureKit")?;
 
-    rgba_image(image)
+    rgba_image(&image)
 }
 
-fn rgba_image(image: CGImage) -> Result<RgbaImage> {
+fn rgba_image(image: &CGImage) -> Result<RgbaImage> {
     let width = u32::try_from(image.width()).context("captured display is too wide")?;
     let height = u32::try_from(image.height()).context("captured display is too tall")?;
     let pixels = image
@@ -340,11 +308,24 @@ fn rgba_image(image: CGImage) -> Result<RgbaImage> {
 }
 
 fn prepare_primary_display() -> Result<PreparedDisplay> {
-    prepare_display(|display| {
-        let frame = display.frame();
+    prepare_display(distance_from_origin)
+}
 
-        frame.origin.x.abs() + frame.origin.y.abs()
+fn prepare_screen(screen: ScreenInUse) -> Result<PreparedDisplay> {
+    prepare_display(|display| {
+        if desktop_bounds(display).is_some_and(|bounds| screen.is_on(bounds)) {
+            -1.
+        } else {
+            distance_from_origin(display)
+        }
     })
+}
+
+/// The main display is the one where the desktop begins.
+fn distance_from_origin(display: &SCDisplay) -> f64 {
+    let frame = display.frame();
+
+    frame.origin.x.abs() + frame.origin.y.abs()
 }
 
 fn prepare_display_containing(region: DesktopRegion) -> Result<PreparedDisplay> {
@@ -400,9 +381,10 @@ fn prepare_display(score: impl Fn(&SCDisplay) -> f64) -> Result<PreparedDisplay>
         .with_excluding_applications(&own_app_refs, &[])
         .try_build()
         .context("failed to configure ScreenCaptureKit display capture")?;
-    let pixel_size = SCShareableContentInfo::for_filter(&filter)
-        .map(|info| info.pixel_size())
-        .unwrap_or_else(|| (display.width(), display.height()));
+    let pixel_size = SCShareableContentInfo::for_filter(&filter).map_or_else(
+        || (display.width(), display.height()),
+        |info| info.pixel_size(),
+    );
 
     anyhow::ensure!(
         pixel_size.0 > 0 && pixel_size.1 > 0,
@@ -514,7 +496,7 @@ fn ordered_windows(content: &SCShareableContent) -> Vec<SCWindow> {
     windows
 }
 
-fn sample_buffer_rgba(sample: CMSampleBuffer, width: u32, height: u32) -> Result<Vec<u8>> {
+fn sample_buffer_rgba(sample: &CMSampleBuffer, width: u32, height: u32) -> Result<Vec<u8>> {
     let pixel_buffer = sample
         .image_buffer()
         .context("ScreenCaptureKit frame contains no pixel buffer")?;
@@ -540,8 +522,8 @@ fn sample_buffer_rgba(sample: CMSampleBuffer, width: u32, height: u32) -> Result
         .chunks_exact(guard.bytes_per_row())
         .take(usize::try_from(height)?)
     {
-        for pixel in row[..row_bytes].chunks_exact(4) {
-            rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+        for &[blue, green, red, alpha] in row[..row_bytes].as_chunks::<4>().0 {
+            rgba.extend_from_slice(&[red, green, blue, alpha]);
         }
     }
 

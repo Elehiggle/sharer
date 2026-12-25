@@ -1,0 +1,91 @@
+//! Keeps the second press of a double click from what has just come up.
+//!
+//! A question opens, a menu closes or a capture is shown, and the pointer has not moved.
+//! Without this the second press would delete the file, or make the capture public.
+
+use std::{
+    mem::{self, Discriminant},
+    time::{Duration, Instant},
+};
+
+use gpui_kit::{App, DispatchPhase, Entity, Global, MouseDownEvent, Window};
+
+use crate::{
+    app::{
+        desktop::Desktop,
+        state::{Page, SettingsSection, Work},
+    },
+    ui::widgets::popup,
+};
+
+/// Whoever still presses after this time means what lies there now, such as "Cancel".
+///
+/// That goes for one press. Whatever it leads to is as new as the first thing was.
+const LOOK: Duration = Duration::from_secs(1);
+
+/// Whatever decides which controls lie in the window.
+#[derive(Debug, PartialEq)]
+struct Scene {
+    page: Page,
+    section: SettingsSection,
+    work: Discriminant<Work>,
+    shown: i64,
+    has_link: bool,
+    /// Which of the question, the encoder and the setup cover the page.
+    covers: [bool; 3],
+    commands: usize,
+}
+
+/// The last press that counted whatever the window showed.
+#[derive(Debug, Default)]
+struct Pressed {
+    scene: Option<Scene>,
+    /// When a series of presses began, until one of its later presses has counted.
+    beginning: Option<Instant>,
+}
+
+impl Global for Pressed {}
+
+/// Look at every press before anything else does. Call it while the first element is painted.
+pub(super) fn watch(desktop: &Entity<Desktop>, window: &mut Window) {
+    let desktop = desktop.clone();
+
+    window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+        if phase != DispatchPhase::Capture {
+            return;
+        }
+
+        let scene = scene(&desktop, cx);
+        let now = cx.background_executor().now();
+        let first = cx.default_global::<Pressed>();
+        let is_new = event.click_count < 2;
+
+        if is_new || first.beginning.is_some_and(|time| now - time >= LOOK) {
+            *first = Pressed {
+                scene: Some(scene),
+                beginning: is_new.then_some(now),
+            };
+        } else if first.scene.as_ref() != Some(&scene) {
+            cx.stop_propagation();
+        }
+    });
+}
+
+fn scene(desktop: &Entity<Desktop>, cx: &App) -> Scene {
+    let state = &desktop.read(cx).state;
+    let receipt = &state.latest.receipt;
+
+    Scene {
+        page: state.page,
+        section: state.settings.section,
+        work: mem::discriminant(&state.work),
+        shown: receipt.entry_id,
+        has_link: !receipt.link.is_empty(),
+        covers: [
+            state.confirmation.is_some(),
+            state.encoder.is_some(),
+            state.wizard.visible,
+        ],
+        commands: popup::commands(cx),
+    }
+}

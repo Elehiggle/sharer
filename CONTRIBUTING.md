@@ -2,11 +2,11 @@
 
 Whether you are fixing a typo, adding a provider, or telling us the capture math is wrong, all of it helps. If you disagree with how something is done, that is even better. Open an issue or a PR.
 
-ShareR is small enough that you can understand the part you care about without learning the whole application. UI work mostly lives in `ui/` and `src/views/`. Capture work lives in `src/capture/`. Upload work lives in `src/upload/`. Start there and follow the types outward only when you need to.
+ShareR is small enough that you can understand the part you care about without learning the whole application. UI work mostly lives in `src/ui/`, and what the UI shows is decided in `src/app/`. Capture work lives in `src/capture/`. Upload work lives in `src/upload/`. Start there and follow the types outward only when you need to.
 
 ## Getting set up
 
-ShareR requires Rust 1.95 or newer. The default build is headless and avoids graphical dependencies:
+ShareR requires Rust 1.100 or newer; `rust-toolchain.toml` pins the exact version that CI uses. The default build is headless and avoids graphical dependencies:
 
 ```bash
 cargo build
@@ -21,8 +21,10 @@ cargo build --features desktop
 Ubuntu needs the desktop development libraries first:
 
 ```bash
-sudo apt install libasound2-dev libayatana-appindicator3-dev libgbm-dev libgtk-3-dev libpipewire-0.3-dev libwayland-dev libxdo-dev libxkbcommon-dev
+sudo apt install libasound2-dev libayatana-appindicator3-dev libfontconfig-dev libgbm-dev libgtk-3-dev libpipewire-0.3-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev
 ```
+
+The build also needs a C compiler and libclang for `bindgen`, for example from `build-essential` and `clang`.
 
 On Windows, use the MSVC Rust toolchain and install Visual Studio Build Tools with the **Desktop development with C++** workload and a Windows SDK. The desktop build also needs:
 
@@ -36,32 +38,35 @@ The macOS desktop build targets macOS 14 and is compiled separately for Apple si
 
 Some checks use small standalone tools:
 
-| Tool                                                      | Used for                        |
-| --------------------------------------------------------- | ------------------------------- |
-| Prettier                                                  | Markdown formatting             |
-| Rulewright                                                | Repository-specific Rust rules  |
-| shfmt                                                     | Screenshot generator formatting |
-| ShellCheck                                                | Screenshot generator linting    |
-| actionlint                                                | GitHub Actions workflow linting |
-| ImageMagick, Python 3, SQLite, Xvfb, Openbox, and xdotool | Screenshot generation           |
+| Tool                                                                             | Used for                        |
+| -------------------------------------------------------------------------------- | ------------------------------- |
+| Prettier                                                                         | Markdown formatting             |
+| Rulewright                                                                       | Repository-specific Rust rules  |
+| shfmt                                                                            | Screenshot generator formatting |
+| ShellCheck                                                                       | Screenshot generator linting    |
+| actionlint                                                                       | GitHub Actions workflow linting |
+| ImageMagick, Python 3, SQLite, Xvfb, Openbox, xdotool, and Mesa's Vulkan drivers | Screenshot generation           |
 
 ## Day-to-day commands
 
 ```bash
 cargo build --features desktop              # build the app
 cargo test --lib --bins --tests             # test the headless build
-cargo test --features desktop --lib --bins --tests
+cargo test --features driver --lib --bins --tests
 cargo clippy --all-targets                   # lint the headless build
 cargo clippy --features desktop --all-targets
+cargo clippy --features driver --all-targets # lint the UI tests too
 cargo bench --bench memory                   # check allocation boundaries
 rulewright --strict                          # repository rules
 ```
+
+The `driver` feature is `desktop` plus GPUI's test support, which the UI tests need. With `desktop` alone those tests are left out without a message. Never build a release with `driver`; CI checks that the test support does not reach the desktop build.
 
 For memory-constrained machines and WSL, use the existing CI profile and one compiler job for desktop builds and tests:
 
 ```bash
 cargo build --profile ci --jobs 1 --config profile.ci.package.sharer.opt-level=0 --features desktop --bin ShareR
-cargo test --profile ci --jobs 1 --config profile.ci.package.sharer.opt-level=0 --features desktop --lib --bins --tests
+cargo test --profile ci --jobs 1 --config profile.ci.package.sharer.opt-level=0 --features driver --lib --bins --tests
 ```
 
 The CI profile disables debug symbols and incremental compilation; the override also disables ShareR's development optimization. A job limit reduces concurrent compiler work but is not a memory cap; use an OS or container memory limit when sharing RAM with other applications.
@@ -74,13 +79,33 @@ Run `cargo fmt` before committing. The full gate used for a final check is liste
 | ------------------- | ----------------------------------------------------------------------- |
 | `src/capture/`      | Platform capture, coordinates, color conversion, encoding, and resizing |
 | `src/app/`          | Desktop coordination, jobs, UI lifecycle, and region selection          |
-| `src/views/`        | Rust callbacks and view models for Slint                                |
+| `src/ui/`           | Pages, dialogs, region overlay, shared widgets, theme, and UI tests     |
 | `src/upload/`       | Streaming payloads, metadata removal, and uploader providers            |
 | `src/storage.rs`    | SQLite settings and paginated upload history                            |
-| `ui/`               | Slint views, shared components, theme, and models                       |
-| `assets/fonts/`     | Bundled IBM Plex Sans fonts, source checksums, and license              |
+| `assets/fonts/`     | Bundled Archivo cuts, their source and checksums, and license           |
 | `tests/fixtures/`   | Licensed reference images used by transformation tests                  |
 | `docs/screenshots/` | README screenshots and their generator                                  |
+
+### Words in the code
+
+The interface has names of its own. The same word means the same thing in every file:
+
+| Word           | What it means                                                                 | Where                                                      |
+| -------------- | ----------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| Bench, exhibit | The dark area with rulers, and what lies on it                                | `src/ui/widgets/bench.rs`                                  |
+| Ruler, flag    | The measured edge of the bench, and the number that stands on it              | `src/ui/widgets/ruler.rs`                                  |
+| Readout        | The column with facts and actions about one capture                           | `src/ui/capture/readout.rs`, `src/ui/history/readout.rs`   |
+| Deck           | The keys below the bench that start something                                 | `src/ui/capture/deck.rs`                                   |
+| Strip          | The one line between bench and deck for what comes first                      | `src/ui/capture/strip.rs`                                  |
+| Band           | A line above the save bar of Settings that opens and closes                   | `src/ui/settings/bands.rs`                                 |
+| Slip           | The small window that tells something while the main window is away           | `src/app/slip.rs`, `src/ui/slip.rs`                        |
+| Place          | Where a capture is: on this computer, public, or not public yet               | `src/ui/widgets/place.rs`, `src/ui/places.rs`              |
+| Verb, subject  | Something that can be done, and the capture it is done with                   | `src/ui/widgets/verbs.rs`                                  |
+| Landing        | A new capture on its way from the screen to the bench                         | `src/app/landing.rs`                                       |
+| Flight, pose   | A picture that moves between two places of the window, and how it lies on one | `src/ui/widgets/bench/flight.rs`, `src/ui/widgets/pose.rs` |
+| Status, notice | How things stand or how a job has ended, and the answer to one action         | `src/app/state.rs`                                         |
+| Told           | A status or notice with a number, so that the same words can be news twice    | `src/app/told.rs`                                          |
+| Effect         | Something that `Desktop` wants from the platform, such as a window            | `src/app/desktop.rs`                                       |
 
 ## A few rules that matter
 
@@ -88,23 +113,49 @@ Run `cargo fmt` before committing. The full gate used for a final check is liste
 
 **Do not hide copies.** Ordinary files stream from disk. Generated captures move into the upload body. A change that silently duplicates a large image or recording is a regression even if it looks fast in a small test.
 
-**Do not invent another control style.** Shared controls and typography belong in `ui/components.slint`. Colors and shared measurements belong in `ui/theme.slint`. Render UI changes in a desktop session because compiling Slint is not a visual test.
+**Do not invent another control style.** Shared controls belong in `src/ui/widgets/`. Colors, typography, and shared measurements belong in `src/ui/theme.rs`. Render UI changes in a desktop session because a passing UI test is not a visual test.
 
-**Keep view preferences separate from settings drafts.** Simple and Advanced disclose controls for the same configuration. Switching views persists only that preference immediately; it must preserve the draft, exact hidden values, and active privacy requirements. Save and Discard still control operational settings.
+**Give text the room it needs.** The size of text follows the system. Set a length that holds text in `rems`, or pass it through `grown` from `src/ui/theme.rs`, and look at the page at 150%. High contrast has colors of its own there, and the tests next to them check every pair.
 
-**Keep first-run upload consent explicit.** Fresh desktop setup starts with Local only selected, local copies on, and automatic uploads off. Selecting a provider must not enable automatic uploads. Preserve completed configurations and begin setup replay with their saved choices; the first-run staging rule must not silently rewrite existing settings or redefine explicit Reset behavior.
+**Use one word for one thing.** Texts are plain American English: capture (a screenshot or a recording), entry (in the history), host (where uploads go), public link, deletion link. A control says what it does in a few words, and a help text adds only what the label does not say. Labels of settings live in `src/ui/changes.rs`, labels of actions in `src/ui/widgets/verbs.rs`, and words that several views need in `src/ui/words.rs`. Say **this PC** or **this Mac** through `presentation::by_system`.
 
-**Redistribute bundled font licenses.** The desktop app embeds unmodified IBM Plex Sans. Its provenance and checksums live in `assets/fonts/README.md` in the source tree. Keep `IBM-PLEX-SANS-OFL.txt` in Linux, Windows, and macOS packages, including test artifacts, and inside the macOS app's Resources directory so the notice stays with a moved app bundle.
+**Keep decisions out of the views.** Code in `src/ui/` shows a `UiState` and calls `Desktop` in `src/app/`, which decides and can be tested without a window. Start animations only for something that changed: an idle window must not redraw.
 
-**Treat deletion URLs as secrets.** They are capabilities, not ordinary public links. Do not put real endpoints, credentials, deletion URLs, or user paths in tests, screenshots, logs, or documentation.
+**Keep view preferences separate from settings drafts.** **Show all options** discloses more controls of the same configuration. Turning it on or off persists only that preference immediately; it must preserve the draft, exact hidden values, and active privacy requirements. Save and Discard still control operational settings.
+
+**Keep first-run upload consent explicit.** Fresh desktop setup starts with **Keep captures on this PC** selected, which saves captures and turns automatic uploads off. Only **Upload every capture** may enable them; choosing a host for the Upload button must not. Going back to **Keep captures on this PC** also gives up the host that was chosen for the uploads, and the last step names the one that is saved. Preserve completed configurations and begin setup replay with their saved choices; the first-run staging rule must not silently rewrite existing settings or redefine explicit Reset behavior.
+
+**Redistribute bundled font licenses.** The desktop app embeds cuts of Archivo. Its provenance and checksums live in `assets/fonts/README.md` in the source tree. Keep `ARCHIVO-OFL.txt` in Linux, Windows, and macOS packages, including test artifacts, and inside the macOS app's Resources directory so the notice stays with a moved app bundle.
+
+**Treat deletion URLs as secrets.** They are capabilities, not ordinary public links. Do not put real endpoints, credentials, deletion URLs, or user paths in tests, screenshots, logs, or documentation. A host can send back what it was sent, so every text of a host goes through `src/upload/secrets.rs` before it becomes part of an error.
+
+**Redistribute the notices of third parties.** The desktop app links GPUI and GPUI Kit and uses Lucide icons. Keep `THIRD-PARTY-NOTICES.txt` and `LUCIDE-LICENSE.txt` in the same places as the font license. `.github/scripts/check-notices.py` finds a crate whose license asks for a notice of its own, such as a BSD license: add it with its copyright lines to section 6. It also reads the sources, and finds a file from elsewhere that brings a BSD license into a crate with another one. A file under any other license is found by nobody: look for one before you add a crate, above all in C code.
+
+**Keep the repaired crates until GPUI has newer ones.** `patches/` has a copy of two crates that GPUI uses, each with repairs that its `README.md` describes: `accesskit_unix` talks to screen readers on Linux, and `gpui_platform_windows` draws the windows on Windows. `[patch.crates-io]` in `Cargo.toml` puts them in the place of the releases. When Cargo reports that a patch is not used in the crate graph any more, look whether the newer release has the repairs, and remove the copy with its line. To check the first one, run ShareR with Orca, open Settings, go back to Capture, and open Settings again: Orca has to name every control on the second visit too. To check the second one, minimize ShareR on Windows, change the resolution of the display, and bring ShareR back: its page has to fill the window.
+
+**Say where a picture comes from.** `assets/example.jpg`, `assets/mark.svg`, and `assets/macos/menu-bar.png` were drawn for ShareR and are under its MIT License; the text in the example is set in Archivo. Add only pictures of which the same can be said, or keep their license beside them.
 
 ## Capture backends
 
-macOS uses ScreenCaptureKit for full-display pixels, window metadata, and persistent recording streams. A static screen may produce idle callbacks without a new image, so recording retains the latest native sample until a new frame arrives. Interactive region screenshots use the system `screencapture` picker and currently ignore logical-size and resize-quality preferences. The recording selector currently presents the primary display; logical recording size uses ScreenCaptureKit's scaling rather than the screenshot resize filter.
+A region screenshot is one captured moment. `freeze_displays` takes a picture of every display before the overlays open, and the overlays own these pictures. The overlay, the picture that moves to the Capture page, and the file all show the same pixels. Never capture the desktop again after the choice: it has moved on by then. Region recordings are the exception. They use the frozen picture only for the selection and then open a live source.
 
-Windows uses Windows Graphics Capture. HDR detection combines the display's Advanced Color state with the captured pixel range before choosing SDR or Ultra HDR output.
+Nothing of ShareR may be in that moment, and nothing else may show between the overlays and the main window. The window and the slip have to be gone before `freeze_displays`. Windows hides the window without an animation, and under X11 it becomes transparent first because some compositors fade it. Under Wayland no program can hide its window, and none can say where the next one opens. For a screenshot the main window therefore stays where it is and draws nothing, see `src/ui/veil.rs`. A frame that the compositor draws around it stays in the picture, and so does the empty tile of a tiled layout: closing the window would move all the others, and it would come back in another place. For a recording it stays only if it stood behind another program. One in use would keep the keyboard for minutes and show nothing for it, so it is closed then, and so is one in full screen, because many compositors draw black behind that. `Absence::may_leave_it_empty` in `src/app/shell.rs` has these rules. A closed window can still fade, because it cannot refuse an animation there. A window that stood behind another program goes back behind it after the capture (`HiddenWindow::show_aside`), and the keyboard goes back to that program. `src/app/shell/afterglow.rs` knows how long each of these and the menu of the tray may still be seen, and every capture waits for the rest of that time. A window that is about to appear cannot be taken away yet, so a capture lets the window manager show it first, for a second at most. If nothing of ShareR was there, a shortcut takes the picture at once.
 
-Linux uses xcap under X11 and screenshot portals under supported Wayland compositors. Native Wayland region recording is intentionally unavailable because repeatedly opening an interactive screenshot portal is not a recording pipeline.
+After the choice of a screenshot the overlays turn into the untouched desktop and stay until the window behind them has drawn a frame, or for 300 ms at most. A window that was closed and opens again has to draw two, because a compositor may show only the second one. GNOME under Wayland is the exception: it has no layer for overlays and would give the window another place, so they close first. They also close first for a recording, which films the desktop itself. Its window comes back beside the recorded region if it does not cover any of it, and with the result otherwise.
+
+A line around the region shows what is recorded (`src/app/native/frame.rs`). It is made of four small windows of the system, because one large window would cost memory and could swallow clicks. Windows and macOS leave them out of the recording. X11 and Wayland cannot, so there every bar has to lie outside of the region, and is missing where the display ends. A Wayland compositor places windows in whole units of its own, so `CapturedScreen::region_in_units` rounds outwards. Never use the size of a display from gpui for that: it rounds the scale of the display. The slip about a recording goes into a corner that is not recorded (`Native::slip_beside`), or to another display. A Wayland compositor does not say how much room its panels take, so the corner has to be clear with a margin. If nothing else can stop the recording, that slip stays until the end, and the window comes back only if there is no such corner.
+
+macOS uses ScreenCaptureKit for full-display pixels, window metadata, and persistent recording streams. A static screen may produce idle callbacks without a new image, so recording retains the latest native sample until a new frame arrives. Interactive region screenshots use the system `screencapture` picker, which also takes windows and shows the live desktop, and currently ignore logical-size and resize-quality preferences. The overlay of ShareR serves only recordings there. The recording selector currently presents the primary display; logical recording size uses ScreenCaptureKit's scaling rather than the screenshot resize filter.
+
+Windows uses Windows Graphics Capture, through windows-capture; xcap only lists the displays and windows there. HDR displays are captured as half floats and all others as 8-bit colors. Every capture gets a graphics device of its own, because one that was kept is of no use any more after the driver was updated or restarted. For a selection the captures of all displays start at the same time, so that they show the same moment. DXGI decides whether a display is HDR. Advanced Color alone does not, because it also manages the colors of ordinary displays, where 1.0 is the white of the display and not 80 nits. The white of ordinary windows on an HDR display is the SDR white level that Windows reports. An HDR file is written if some channel is above 80 nits, or above that white if it is darker. The file has no nits: a viewer multiplies its light by the white of the display it is on. So light goes to the encoder as a share of white, not in nits, and an ordinary window looks like every other window there. The brightest tones of the standard picture, the one inside the file and the one of a PNG, are compressed only if more than one in 10,000 pixels has a channel more than 1% above white, since programs that draw in 10 bit round white up by less. Neither those few pixels nor light above the maximum that DXGI reports for the display set the scale; games write sparks of 10,000 nits that no display shows, and everything else would pay for them. Compression starts at 80% of white for a small highlight, and as low as 35% if most of the picture is brighter than white. Channels below zero, which stand for colors outside of sRGB, are cut off: both kinds of file have the primaries of sRGB. The frame callback only copies, because Windows calls it from a handler that a panic must not cross; everything else happens on the thread that waits for the frame.
+
+A recording on Windows keeps one capture open (`src/capture/windows/film.rs`). Windows sends a picture only when something changes. The callback lets the graphics chip copy the region out of it, and the recorder reads the newest copy whenever a frame is due. If there is none, `RegionCapturer::capture_rgba` returns nothing, and the last frame stays for longer. A recording holds no HDR. Its frames are drawn like the standard version of a screenshot, but the room for light above white changes slowly (`scrgb::Iris`): if every frame got what it needs, text beside an HDR video would flicker.
+
+Under X11, ShareR reads frozen displays and region recordings from the X server itself, in physical pixels (`src/capture/x11.rs`). xcap mixes physical and scaled pixels there. It still lists the displays and windows, takes full-display screenshots, and stands in on displays with an unusual color depth.
+
+Under Wayland, `src/capture/wayland/` copies each display through `wlr-screencopy` where the compositor has it, and asks the screenshot portal otherwise: once for a selection, and never again after the choice. The picture says how many pixels a display has; the compositor says where it is. Never ask the X server inside a Wayland session for either, because it does not know the scale. A recording repeats the same copy, so it needs `wlr-screencopy`; opening an interactive screenshot portal for every frame is not a recording pipeline.
+
+`Abilities` in `src/app/state.rs` says once at the start whether shortcuts and recordings work on this desktop. A tray can come and go, so its state changes while ShareR runs. The interface leaves out what does not work, or says why, and never promises it.
 
 ## Memory contracts
 
@@ -115,6 +166,7 @@ These are tested boundaries, not aspirations:
 | Validate an upload lifetime                 | 0 allocations                                      |
 | Hand an owned 4 MiB capture to the uploader | 0 allocations                                      |
 | Wrap an owned 4 MiB recording for upload    | 1 allocation under 128 bytes, buffer is not copied |
+| Reduce a chosen region for the window       | Peak heap below twice the reduced picture          |
 | Prepare a sparse 64 MiB file for streaming  | Less than 16 KiB allocated                         |
 | Clean a 32 MiB file-backed image            | Peak heap below 128 KiB; source stays unchanged    |
 | Stream a 16 MiB multipart upload            | Peak heap below 2 MiB                              |
@@ -124,11 +176,43 @@ These are tested boundaries, not aspirations:
 | SQLite page cache                           | 512 KiB target                                     |
 | Render upload history                       | 25 entries per page                                |
 
-Closing to the tray drops the Slint component and rendered history model when no settings draft or setup session is open. Unsaved settings and setup stay in a hidden UI session so reopening preserves the user's work. Actually quitting with unsaved settings asks whether to discard them; cancelling returns to Settings. Allocator and operating-system working-set pages may remain resident after UI objects are freed.
+A frozen desktop is held once, in the pictures of the overlays. Beside them lie the half floats of every HDR display with something brighter than 80 nits, eight bytes for each pixel. The light of the other displays is released when the chosen part is cut out, and the pictures when the overlays are closed. Only the chosen part stays until its file is written.
 
-Animated recording encodes one bounded frame at a time into a temporary file. RGBA input is limited to 32 MiB per frame. Encoded output is configurable from 1 to 3 GiB, below WebP's 32-bit container-size limit; this does not promise a fixed process RSS ceiling.
+Closing to the tray removes the GPUI window, its rendered history, and every decoded picture when no settings draft or setup session is open. Unsaved settings and setup stay in a hidden window so reopening preserves the user's work. Actually quitting with unsaved settings asks whether to discard them; canceling returns to Settings. With a tray, closing the window never ends running work; `src/app/quitting.rs` decides what quitting asks and when it happens. GPUI keeps the graphics device and its driver for the lifetime of the process. On Linux with glibc, ShareR fixes the size from which freed buffers go straight back to the system; otherwise every thread that held a screen would keep some. Allocator and operating-system working-set pages may remain resident after UI objects are freed.
 
-The latest-result preview uses one background decoder worker and bounded request/result queues. It accepts regular PNG and JPEG files up to 32 MiB, limits either image dimension to 8192 pixels, limits total pixels to 16,777,216, and rejects decoded image data above 64 MiB. The retained RGBA thumbnail is at most 640 × 360. The decoder receives a 128 MiB allocation budget; this is a best-effort decoder limit, not a guarantee about process RSS or every codec allocation. Stale results must never replace a newer artifact, and oversized or unsupported files must retain their ordinary file actions.
+`src/app/slip.rs` decides what the desktop tells while the main window is away, and `src/ui/slip.rs` draws it in a small window of its own. That window and the thumbnail in it exist only while there is something to tell, and it leaves the screen before every capture. A failure is told there as well, with one button for the step that helps, and stays until the pointer has been on it. Only a question brings up the main window, or a failure that no slip can show. Use `Desktop::bring_up_window` for that wherever a picture may be being taken at that moment, because it waits for its end; request `Effect::ShowWindow` directly only where `Work` rules that out. A window that nobody has asked for also waits for the end of a recording.
+
+Whatever changes while the focus stays where it is has to be told to screen readers as well. `src/ui/voice.rs` compares what each topic has to say with what it said before, and hands the news to a live region in the main window. Something new gets a function in its page that returns `News` in the words of the page, and an entry in `TOPICS`. Steps are told, percentages are not.
+
+A capture must never be lost. The worker tries the capture folder, then the folders it was started with as refuges, and `src/app/held.rs` keeps the bytes in memory if none of them takes the file. That can happen to several captures, and none of them replaces another one.
+
+An animated WebP is written frame by frame into a temporary file. `src/recording/webp/changes.rs` finds the rectangle that is different from the frame before, `encoder.rs` encodes it on one of at most four threads, and `container.rs` appends the results in their order. The rectangle consists of whole blocks of the encoder, because anything smaller leaves a shadow of what has moved. If all threads are busy, capturing waits, so memory stays bounded, and `Pace` tells the user when that made the recording clearly too slow. RGBA input is limited to 32 MiB per frame. Encoded output is configurable from 1 to 3 GiB, below WebP's 32-bit container-size limit; this does not promise a fixed process RSS ceiling.
+
+ShareR cannot decode an MP4. `src/recording/cover.rs` therefore adds a `uuid` box to the end of a finished recording, with its size, its duration, and its first frame as a JPEG. Players skip a box of a type that they do not know. `src/app/picture_file.rs` finds it from the last bytes of the file, however long that is.
+
+The latest-result preview uses one background decoder worker and bounded request/result queues. It accepts regular PNG, JPEG, WebP, and GIF files up to 96 MiB, limits either image dimension to 32,768 pixels, limits total pixels to 50,331,648, and rejects decoded image data above 144 MiB. Beyond that only the head of a file is read, for its dimensions. The retained BGRA picture is at most 2560 × 1600. Copies of half the size each keep small lines when it is drawn smaller, and all of them together stay below 21 MiB. The pictures of history records are decoded within the same input limits, at most three at the same time, only one of them if it takes more than 64 MiB, and at most 512 × 320; of a very tall one only the top is kept. The part of a frozen display that was chosen as a region is reduced to the same 2560 × 1600 and stays only until its file can be shown. A video cannot, so its region stays in place of the preview until another capture comes or the window closes. The decoder receives a 288 MiB allocation budget; this is a best-effort decoder limit, not a guarantee about process RSS or every codec allocation. Stale results must never replace a newer artifact, and oversized or unsupported files must retain their ordinary file actions.
+
+## UI tests
+
+The tests of the interface live in `src/ui/tests/`, one file per page and one `mod` line for each in `src/ui/tests.rs`. They need the `driver` feature, but no display:
+
+```bash
+cargo test --features driver --bin ShareR ui::tests::capture
+```
+
+`harness::TestApp` opens the real main window on GPUI's test platform, over a controller that only records what the platform would have to do. A test clicks and presses keys, then checks what the window shows, what the state is, and which effects were asked for. It finds elements by id or by the label that a screen reader gets; one of our own elements needs `.id(..)` and then `.test_support()` for that. The test platform measures text without the real font, so do not check exact widths.
+
+`GPUI_LEAK_DETECTION=1` makes a test fail when a closed window leaves something behind, as in CI. GPUI reads it while it is compiled: give such a build its own `CARGO_TARGET_DIR`, or GPUI is rebuilt at every change.
+
+These tests show no picture. Look at every change in the app too, in a throwaway profile:
+
+```bash
+SHARER_CONFIG_DIR="$(mktemp -d)" cargo run --features desktop
+```
+
+Its captures still go to your pictures folder unless you choose another one in Settings.
+
+The window opens at 1000 × 680 and gets no smaller than 640 × 460. Look at both sizes, in light and in dark. Under X11, `GPUI_X11_SCALE_FACTOR=1.5` shows another scale; unset `WAYLAND_DISPLAY` to get X11 in a Wayland session. On Linux, `--renderer software` draws without the graphics card.
 
 ## UI screenshots
 
@@ -138,7 +222,7 @@ Generate the README gallery from an existing full desktop binary built under the
 ./docs/screenshots/generate.sh /absolute/path/to/ShareR
 ```
 
-The generator needs Python 3, Xvfb, Openbox, xdotool, SQLite, and ImageMagick, including `display` and `convert`. It freezes and hashes one full application binary, renders the primary views at 920 × 620 logical pixels and 2x scale, and strips image metadata. A private X server and temporary database contain only synthetic files and links. The result preview comes from an actual local-only region capture; no upload action is invoked. Simple settings and a separate Advanced recording view demonstrate both disclosure levels. Runs preserve available diagnostic frames and application/window-manager logs beside the output, including when an interaction fails.
+The generator needs Python 3, Xvfb, Openbox, xdotool, SQLite, ImageMagick (including `display` and `convert`), and Mesa's software Vulkan driver from `mesa-vulkan-drivers`. It freezes and hashes one full application binary, renders the primary views at 1000 × 680 logical pixels and 2x scale, and strips image metadata. A private X server, home directory, and temporary database contain only synthetic files and links. The region selection and the result preview come from an actual local-only region capture; no upload action is invoked. The pages and the sections of Settings are reached with keyboard shortcuts, Tab, and the arrow keys, so a changed layout does not break the script. It fails when a view shows nothing new. Runs preserve available diagnostic frames and application/window-manager logs beside the output, including when an interaction fails.
 
 Without a binary argument, the script permits an automatic build only inside a cgroup v2 memory limit of at most 6 GiB. That build runs offline with the CI profile, one Cargo job, and ShareR optimization level 0. A supplied binary never triggers Cargo. Run the generator in a bounded, network-isolated validation environment; its proxy environment variables are only a fallback, not network isolation. Set `SHARER_SCREENSHOT_OUTPUT_DIR` to write the staged gallery to a scratch directory when the source checkout is read-only.
 
@@ -155,7 +239,7 @@ The EXIF and HDR fixtures come from [Google libultrahdr](https://github.com/goog
 | `minnie_sdr_with_exif.jpg` | `tests/data/minnie-320x240-yuv-icc.jpg` | `171bc422d337d8ba3bd3935cc489c0f755f83687ea7bb39337a7d407b657b08f` |
 | `apple_gainmap_new.jpg`    | `tests/data/apple_gainmap_new.jpg`      | `492a94bd0636bcf15b3f560c68142a7783936c1597e78b0d0461d8be7fddc078` |
 
-Tests verify that identifying metadata removal preserves SDR pixels, ICC profiles, HDR gain-map pixels and rendering XMP, and the sizes and offsets in JPEG MPF tables. Metadata-free inspection and owned PNG cleaning do not buffer the image. File and reader cleaning streams through a private temporary file. JPEG XML inspection is limited to a 64 KiB packet and 4096 XML nodes; MPF rewriting supports up to 32 images. Unsupported or mixed HDR metadata is rejected before upload rather than retaining identifying fields or changing HDR rendering. Google gain-map image-length references are retained only when they match the unchanged second JPEG; cleaning a referenced secondary image, primary-length references, and padding references are rejected before mutation. They also cover every public resize quality and generated SDR PNG metadata. Do not replace a fixture without updating its provenance and checksum here.
+Tests verify that identifying metadata removal preserves SDR pixels, ICC profiles, HDR gain-map pixels and rendering XMP, and the sizes and offsets in JPEG MPF tables. Metadata-free inspection and owned PNG cleaning do not buffer the image. File and reader cleaning streams through a private temporary file. JPEG XML inspection is limited to a 64 KiB packet and 4096 XML nodes; MPF rewriting supports up to 32 images. Only parts that viewers are known to need are retained, so a new kind of segment or chunk is dropped until it is listed in `src/upload/metadata.rs`. EXIF is replaced by the orientation alone. XMP that describes a gain map among other things is written again with only the gain map, and whatever lies behind the picture is removed. That includes every other JPEG, in front of the gain map or behind it, together with its entry in the MPF table. Only one that says that it is the gain map, or is announced as one, stays. An unknown word about the gain map, a wrong gain-map length, the length of another image, padding, and a referenced second JPEG that would have to change itself lead to the question whether the file is uploaded with its metadata, before any byte has changed. They also cover every public resize quality and generated SDR PNG metadata. Do not replace a fixture without updating its provenance and checksum here.
 
 ## Uploaders
 
@@ -171,9 +255,13 @@ Run the same checks the repository expects:
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo clippy --features desktop --all-targets -- -D warnings
+cargo clippy --features driver --all-targets -- -D warnings
 cargo test --lib --bins --tests
-cargo test --features desktop --lib --bins --tests
+cargo test --features driver --lib --bins --tests
 cargo bench --bench memory
+xvfb-run --auto-servernum bash -c 'openbox & cargo test --features driver --bin ShareR -- --ignored --skip managed_download_verifies_the_release_and_installs_a_working_encoder'
+xvfb-run --auto-servernum cargo test --features driver --test clipboard_lifetime -- --ignored
+python3 .github/scripts/check-notices.py
 rulewright --llm
 rulewright --strict
 shfmt -d docs/screenshots/generate.sh
@@ -181,6 +269,8 @@ shellcheck docs/screenshots/generate.sh
 actionlint
 git ls-files -z -- '*.md' | xargs -0 prettier --no-config --no-editorconfig --ignore-path /dev/null --parser markdown --check
 ```
+
+The two commands with `xvfb-run` are for Linux. They run the tests that need FFmpeg with libx264 or an X11 desktop with a window manager, on a display of their own. The one that they skip downloads an encoder from the internet: run it by its name after a change of `src/recording/ffmpeg/install.rs`.
 
 The Markdown check uses an existing Prettier 3.8.3 installation, only tracked Markdown files, and no repository configuration or EditorConfig. It does not install packages or load plugins.
 
@@ -190,14 +280,18 @@ For UI changes, regenerate the screenshots and inspect every affected view at th
 
 Use separate acceptance gates for layout, interaction, and state handling. Layout review must inspect actual renders at 100%, 150%, and 200%, including intermediate scroll positions: labels must fit, related controls must align, and scrollbars must have clear space beside content. Interaction review must exercise mouse and keyboard focus, popup selection, cancellation, and reopening. State review must verify saved settings and files after success, failure, and cancellation. Ask a reviewer who did not implement the view to judge the screenshots; a successful build or screenshot command does not pass the visual gate. Record the tested binary, fixtures, and any platform-specific gaps before publishing the gallery.
 
-For the capture workspace, also inspect PNG and JPEG previews, unsupported formats, missing or oversized files, and a newer result arriving while an older preview is loading. Copy/open feedback must preserve the capture or upload outcome. A failed new attempt must clearly distinguish its error from the retained previous artifact, and cancellation must not look like failure. Check effective forced-proxy messaging and the no-output/unconfigured-uploader readiness states. Stop recording and Cancel upload must remain reachable at the minimum window size. Exercise Simple/Advanced switching with unsaved edits and exact custom values, then Save, Discard, close, and reopen. History review must combine search, filters, sort order, pagination, and deletion; use fake deletion links to verify that their secret values cannot produce search matches. Include a large history with missing paths to measure event-loop responsiveness while the background worker reconciles it.
+For the capture workspace, also inspect PNG and JPEG previews, unsupported formats, missing or oversized files, and a newer result arriving while an older preview is loading. Copy/open feedback must preserve the capture or upload outcome. A failed new attempt must clearly distinguish its error from the retained previous artifact, and cancellation must not look like failure. Check effective forced-proxy messaging and the no-output and missing-host readiness states. Stop recording and Cancel upload must remain reachable at the minimum window size. Turn **Show all options** on and off with unsaved edits and exact custom values, then Save, Discard, close, and reopen. History review must combine search, filters, sort order, pagination, and deletion; use fake deletion links to verify that their secret values cannot produce search matches. Include a large history with missing paths to measure event-loop responsiveness while the background worker looks at its files.
 
 Record design, interaction, feature/state, and security verdicts separately, with unresolved issues and the evidence each reviewer actually inspected. Linux/Xvfb screenshots establish Linux layout evidence only. They do not establish native Windows or macOS behavior, screen-reader compatibility, working system capture permissions, or a passed security review. Keep those gaps explicit until their corresponding checks run.
 
-Windows CI runs the complete headless and desktop test suites, including redirected CLI output, per-user startup registration in a disposable non-startup registry subtree, and single-instance coordination. For native UI checks, use an isolated `SHARER_CONFIG_DIR` and a local test uploader; do not change the user's login registration or upload their captures.
+Windows CI lints the code that only Windows compiles, and runs the complete headless and desktop test suites, including redirected CLI output, per-user startup registration in a disposable non-startup registry subtree, and single-instance coordination. For native UI checks, use an isolated `SHARER_CONFIG_DIR` and a local test uploader; do not change the user's login registration or upload their captures.
 
-macOS CI runs the headless and desktop suites on both Apple silicon and Intel runners. Its capture tests cover retained static frames and Retina coordinate calculations without requiring screen-recording permission. The plist checks include native `plutil` and `PlistBuddy` round trips. These checks do not replace a real Mac session: verify permissions, a recording of an unchanged desktop longer than five seconds, Retina and secondary-display selection, tray behavior, and an actual sign-in. The startup switch currently checks the LaunchAgent file, not external `launchd` disable overrides.
+macOS CI lints and runs the headless and desktop suites on both Apple silicon and Intel runners. Its capture tests cover retained static frames and Retina coordinate calculations without requiring screen-recording permission. The plist checks include native `plutil` and `PlistBuddy` round trips. These checks do not replace a real Mac session: verify permissions, a recording of an unchanged desktop longer than five seconds, Retina and secondary-display selection, tray behavior, and an actual sign-in. Press the space bar in the picker for a region, and take a window: the file has its exact size, without a shadow. Use a shortcut while ShareR is on another space, and once more over a program that fills the screen: the program keeps the keyboard, ShareR stays on its space, and the card with the result appears over the program. The startup switch currently checks the LaunchAgent file, not external `launchd` disable overrides.
 
-Check first-run, replay/cancel, reset, long error messages, and all history deletion choices at 100%, 150%, and 200% scale. A screenshot of a clean default page is not enough: exercise the result card after successful upload, local-save failure, and upload failure, and verify that settings retain exact lifetimes and credentials.
+Linux CI has an X11 desktop with openbox, and nothing for Wayland or for another window manager. Under GNOME or KDE with X11, use a shortcut while another program is in front, and once more while ShareR is on another virtual desktop: the keyboard stays with the program, and ShareR stays where it was. In a tiled layout of Sway or another compositor with `wlr-screencopy`, take a region while ShareR has a tile: no other tile moves, and ShareR comes back in its own. Record a region there without a tray: the slip with the clock stays in a corner that is not recorded, and stops the recording.
 
-Exercise History uploads against a local test server: success must update the original row without a duplicate, and failure or cancellation must preserve the original file and its result actions. Open the actual popup menus, including their conditional upload and deletion items; directly calling Rust callbacks does not test whether a Slint popup dispatches its action after closing. Check keyboard focus through setup and help popups on an interactive desktop.
+A release repeats all of this before it builds its archives, and nothing is published when one of the checks fails.
+
+Check first-run, replay/cancel, reset, long error messages, and all history deletion choices at 100%, 150%, and 200% scale. A screenshot of a clean default page is not enough: exercise the readout of the Capture page after successful upload, local-save failure, and upload failure, and verify that settings retain exact lifetimes and credentials.
+
+Exercise History uploads against a local test server: success must update the original row without a duplicate, and failure or cancellation must preserve the original file and its result actions. Open the actual popup menus, including their conditional upload and deletion items; directly calling a handler does not test whether the popup dispatches its action and closes. Check keyboard focus through the setup, the menus, and the dialogs on an interactive desktop.

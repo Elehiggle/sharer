@@ -6,6 +6,21 @@ use std::{
 
 use super::*;
 
+/// Sends to a server of the test, without a proxy.
+fn client_for(endpoint: &str, header: Option<(&str, &str)>) -> UploadClient {
+    let mut target = UploadTarget {
+        kind: UploaderKind::Custom,
+        custom_url: endpoint.to_owned(),
+        ..UploadTarget::default()
+    };
+
+    if let Some((name, value)) = header {
+        target.authorize_custom_header(name, value).unwrap();
+    }
+
+    UploadClient::for_target(&target, &UploadRoute::Direct).unwrap()
+}
+
 fn stalled_server(
     send_partial_response: bool,
 ) -> (String, mpsc::Receiver<()>, thread::JoinHandle<()>) {
@@ -46,7 +61,7 @@ fn non_reading_server() -> (String, mpsc::Receiver<()>, thread::JoinHandle<()>) 
     (format!("http://{address}/upload"), accepted_rx, server)
 }
 
-fn short_timeout_client(endpoint: &str, read: Duration, total: Duration) -> UploadClient {
+fn impatient_client(endpoint: &str, silence: Duration) -> UploadClient {
     let target = UploadTarget {
         kind: UploaderKind::Custom,
         custom_url: endpoint.to_owned(),
@@ -58,11 +73,45 @@ fn short_timeout_client(endpoint: &str, read: Duration, total: Duration) -> Uplo
         &UploadRoute::Direct,
         UploadTimeouts {
             connect: Duration::from_secs(1),
-            read,
-            total,
+            silence,
         },
     )
     .unwrap()
+}
+
+/// A server that takes its time to read the request, and then answers.
+fn slow_server(pauses: u32, pause: Duration, link: &str) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let answer = format!(
+        r#"{{"data":{{"originalName":"a","size":3,"link":"{link}","deleteLink":"","expiresAt":""}}}}"#
+    );
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = vec![0_u8; 256 * 1024];
+        let mut left = pauses;
+
+        stream
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+
+        while stream.read(&mut request).is_ok_and(|read| read > 0) {
+            if left > 0 {
+                left -= 1;
+                thread::sleep(pause);
+            }
+        }
+
+        let _ = stream.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len()
+            )
+            .as_bytes(),
+        );
+    });
+
+    (format!("http://{address}/upload"), server)
 }
 
 fn small_payload() -> UploadPayload {
@@ -144,12 +193,7 @@ fn upload_redirects_never_send_headers_or_requests_to_another_origin() {
             stream.write_all(response.as_bytes()).unwrap();
             headers
         });
-        let client = UploadClient::new(
-            &endpoint,
-            &UploadRoute::Direct,
-            Some(("X-Api-Key", "fake-upload-secret")),
-        )
-        .unwrap();
+        let client = client_for(&endpoint, Some(("X-Api-Key", "fake-upload-secret")));
 
         assert!(
             client.upload(small_payload(), 60).is_err(),
@@ -216,9 +260,9 @@ fn endpoint_changes_drop_old_headers_and_explicit_headers_authorize_the_new_targ
     target
         .set_custom_url("https://other.example/upload")
         .unwrap();
-    assert!(target.header_name.is_empty());
-    assert!(target.header_value.is_empty());
-    assert!(target.header_endpoint.is_empty());
+    assert_eq!(target.header_name, "");
+    assert_eq!(target.header_value, "");
+    assert_eq!(target.header_endpoint, "");
     assert!(target.validate().is_ok());
     assert_eq!(queued.custom_url, "https://uploads.example/upload");
     assert_eq!(queued.header_value, "fake-old-secret");
@@ -263,12 +307,7 @@ fn basic_auth_endpoints_upload_without_forwarding_credentials_on_redirects() {
             stream.write_all(response.as_bytes()).unwrap();
             headers
         });
-        let client = UploadClient::new(
-            &endpoint,
-            &UploadRoute::Direct,
-            Some(("X-Api-Key", "fake-upload-secret")),
-        )
-        .unwrap();
+        let client = client_for(&endpoint, Some(("X-Api-Key", "fake-upload-secret")));
         let result = client.upload(small_payload(), 60);
 
         if status == 200 {
@@ -310,8 +349,8 @@ fn account_changes_on_the_same_endpoint_require_custom_header_authorization() {
         endpoint.clone_into(&mut changed.custom_url);
         assert!(changed.validate().is_err());
         changed.set_custom_url(endpoint).unwrap();
-        assert!(changed.header_name.is_empty());
-        assert!(changed.header_value.is_empty());
+        assert_eq!(changed.header_name, "");
+        assert_eq!(changed.header_value, "");
         assert!(changed.validate().is_ok());
     }
 }
@@ -383,7 +422,7 @@ fn uploads_without_requested_expiry_accept_server_managed_retention() {
         stream.write_all(response.as_bytes()).unwrap();
         request
     });
-    let client = UploadClient::new(&endpoint, &UploadRoute::Direct, None).unwrap();
+    let client = client_for(&endpoint, None);
     let receipt = client.upload(small_payload(), 0).unwrap();
 
     assert_eq!(receipt.link, "https://files.example/sample.bin");
@@ -397,6 +436,48 @@ fn uploads_without_requested_expiry_accept_server_managed_retention() {
 }
 
 #[test]
+fn a_path_without_a_file_is_explained() {
+    let directory = tempfile::tempdir().unwrap();
+    let missing = directory.path().join("gone.txt");
+    let words = |path: &Path| UploadPayload::from_path(path).unwrap_err().to_string();
+
+    assert_eq!(
+        words(directory.path()),
+        "Folders cannot be uploaded. Choose a single file instead."
+    );
+    assert_eq!(
+        words(&missing),
+        format!("There is no file at {}", missing.display())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_file_in_another_folder_can_be_uploaded() {
+    let folders = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let [file, link] = [0, 1].map(|index| folders[index].path().join(format!("{index}.txt")));
+
+    std::fs::write(&file, "notes").unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let payload = UploadPayload::from_path(&link).unwrap();
+
+    assert_eq!(payload.filename, "1.txt");
+    assert_eq!(payload.len(), 5);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pipe_keeps_nobody_waiting() {
+    let directory = tempfile::tempdir().unwrap();
+    let pipe = directory.path().join("pipe");
+
+    rustix::fs::mkfifoat(rustix::fs::CWD, &pipe, rustix::fs::Mode::RUSR).unwrap();
+    let error = UploadPayload::from_path(&pipe).unwrap_err();
+
+    assert!(error.to_string().ends_with("is a device and not a file"));
+}
+
+#[test]
 fn stalled_upload_can_be_cancelled() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("large-sparse.bin");
@@ -407,8 +488,8 @@ fn stalled_upload_can_be_cancelled() {
         .unwrap();
     let payload = UploadPayload::from_path(&path).unwrap();
     let (endpoint, accepted, server) = non_reading_server();
-    let client = short_timeout_client(&endpoint, Duration::from_secs(2), Duration::from_secs(2));
-    let cancellation = Arc::new(UploadCancellation::default());
+    let client = impatient_client(&endpoint, Duration::from_secs(2));
+    let cancellation = Arc::new(UploadCancellation::new());
     let cancellation_for_upload = Arc::clone(&cancellation);
     let upload = thread::spawn(move || {
         client.upload_with_progress_and_cancellation(
@@ -426,18 +507,138 @@ fn stalled_upload_can_be_cancelled() {
     let error = upload.join().unwrap().unwrap_err();
 
     assert!(is_upload_cancelled(error.as_ref()));
+    assert!(
+        !is_upload_unanswered(error.as_ref()),
+        "a part of a file is no file"
+    );
     assert!(cancellation_started.elapsed() < Duration::from_millis(400));
     server.join().unwrap();
 }
 
+/// Upload a small file, and hear when the last byte has left.
+fn sent_upload(
+    endpoint: &str,
+    cancellation: &Arc<UploadCancellation>,
+) -> thread::JoinHandle<Result<UploadReceipt>> {
+    let client = impatient_client(endpoint, Duration::from_secs(10));
+    let (sent, is_sent) = mpsc::channel();
+    let handle = Arc::clone(cancellation);
+    let upload = thread::spawn(move || {
+        client.upload_with_progress_and_cancellation(
+            small_payload(),
+            60,
+            &handle,
+            move |transferred, total| {
+                if transferred >= total {
+                    let _ = sent.send(());
+                }
+            },
+        )
+    });
+
+    is_sent.recv_timeout(Duration::from_secs(5)).unwrap();
+    upload
+}
+
+/// Only its answer has the link that can delete the file.
 #[test]
-fn total_timeout_bounds_a_server_that_never_responds() {
-    let (endpoint, accepted, server) = stalled_server(false);
-    let client = short_timeout_client(
-        &endpoint,
-        Duration::from_secs(1),
-        Duration::from_millis(100),
+fn a_cancelled_upload_waits_for_the_links_of_a_file_that_the_host_has() {
+    let (endpoint, server) =
+        slow_server(1, Duration::from_millis(300), "https://files.example/kept");
+    let cancellation = Arc::new(UploadCancellation::new());
+    let upload = sent_upload(&endpoint, &cancellation);
+
+    cancellation.cancel();
+    assert_eq!(
+        upload.join().unwrap().unwrap().link,
+        "https://files.example/kept"
     );
+    assert!(cancellation.is_cancelled());
+    server.join().unwrap();
+}
+
+#[test]
+fn an_abandoned_upload_ends_at_once_and_says_what_is_uncertain() {
+    let (endpoint, server) = slow_server(1, Duration::from_millis(900), "https://files.example/a");
+    let cancellation = Arc::new(UploadCancellation::new());
+    let upload = sent_upload(&endpoint, &cancellation);
+    let started = std::time::Instant::now();
+
+    cancellation.cancel();
+    cancellation.abandon();
+    let error = upload.join().unwrap().unwrap_err();
+
+    assert!(started.elapsed() < Duration::from_millis(400));
+    assert!(is_upload_cancelled(error.as_ref()));
+    assert!(is_upload_unanswered(error.as_ref()));
+    server.join().unwrap();
+}
+
+/// The word of the host counts: it has not kept a file that it refuses.
+#[test]
+fn an_answer_that_names_no_link_leaves_it_open_unless_it_refuses() {
+    let transfer = Transfer::default();
+
+    transfer.sent();
+
+    for (answer, is_open) in [
+        (
+            &br#"{"success":false,"data":{"link":"","deletehash":""}}"#[..],
+            false,
+        ),
+        (b"<html>", true),
+    ] {
+        let error = UploaderKind::Imgur
+            .parse(
+                answer,
+                &UploadTarget::default(),
+                providers::ResponseMetadata {
+                    filename: "capture.png".to_owned(),
+                    size_bytes: 1,
+                },
+            )
+            .unwrap_err();
+
+        assert_eq!(
+            is_upload_unanswered(transfer.explained(error).as_ref()),
+            is_open
+        );
+    }
+}
+
+#[test]
+fn silence_bounds_a_server_that_never_responds() {
+    let (endpoint, accepted, server) = stalled_server(false);
+    let client = impatient_client(&endpoint, Duration::from_millis(100));
+    let error = client.upload(small_payload(), 60).unwrap_err();
+
+    accepted.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert!(is_upload_timeout(error.as_ref()));
+    server.join().unwrap();
+}
+
+/// The limit is about silence. A slow line that keeps sending is not silent.
+#[test]
+fn an_upload_may_take_longer_than_the_host_may_be_silent() {
+    let (endpoint, server) = slow_server(20, Duration::from_millis(100), "https://files.example/a");
+    let client = impatient_client(&endpoint, Duration::from_secs(1));
+    let payload = UploadPayload::from_bytes(
+        vec![7; 32 * 1024 * 1024],
+        "recording.mp4".to_owned(),
+        "video/mp4".to_owned(),
+    );
+    let started = std::time::Instant::now();
+    let receipt = client.upload(payload, 60).unwrap();
+
+    assert_eq!(receipt.link, "https://files.example/a");
+    assert!(started.elapsed() > Duration::from_secs(1));
+    server.join().unwrap();
+}
+
+#[test]
+fn silence_bounds_a_stalled_response_body() {
+    let (endpoint, accepted, server) = stalled_server(true);
+    let client = impatient_client(&endpoint, Duration::from_millis(100));
     let error = client.upload(small_payload(), 60).unwrap_err();
 
     accepted.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -446,37 +647,90 @@ fn total_timeout_bounds_a_server_that_never_responds() {
 }
 
 #[test]
-fn read_timeout_bounds_a_stalled_response_body() {
-    let (endpoint, accepted, server) = stalled_server(true);
-    let client = short_timeout_client(
-        &endpoint,
+fn failures_are_told_in_plain_words_and_without_the_address() {
+    let (endpoint, _accepted, server) = stalled_server(true);
+    let client = impatient_client(
+        &format!("{endpoint}?key=private"),
         Duration::from_millis(100),
-        Duration::from_secs(2),
     );
-    let error = client.upload(small_payload(), 60).unwrap_err();
+    let slow = format!("{:#}", client.upload(small_payload(), 60).unwrap_err());
 
-    accepted.recv_timeout(Duration::from_secs(1)).unwrap();
-    assert!(is_upload_timeout(error.as_ref()));
     server.join().unwrap();
+    let unreachable = impatient_client(&format!("{endpoint}?key=private"), Duration::from_secs(1));
+    let gone = format!("{:#}", unreachable.upload(small_payload(), 60).unwrap_err());
+
+    assert_eq!(
+        slow,
+        "the host may have the file, but sent no link: \
+         the host did not answer in time"
+    );
+    assert!(gone.starts_with("the host could not be reached"));
+    assert!(
+        [slow, gone]
+            .iter()
+            .all(|reason| !reason.contains("private") && !reason.contains("127.0.0.1"))
+    );
+}
+
+/// A host of the user's own can answer with everything that it was sent.
+#[test]
+fn a_host_that_repeats_the_key_does_not_bring_it_to_the_screen() {
+    for (status, prefix) in [("403 Forbidden", ""), ("200 OK", "\"")] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/upload", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_upload_request(&stream);
+            let echo = request
+                .lines()
+                .find(|line| line.to_ascii_lowercase().starts_with("authorization"))
+                .unwrap();
+            let answer = format!("{prefix}{echo}{prefix}");
+            let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}", answer.len());
+
+            stream
+                .write_all(format!("{head}\r\nConnection: close\r\n\r\n{answer}").as_bytes())
+                .unwrap();
+        });
+        let client = client_for(&endpoint, Some(("Authorization", "Bearer top-secret")));
+        let error = client.upload(small_payload(), 0).unwrap_err();
+        let told = format!("{error:#}").to_ascii_lowercase();
+
+        server.join().unwrap();
+        assert!(told.contains("authorization: (hidden)"), "{told}");
+        assert!(!told.contains("top-secret"), "{told}");
+    }
 }
 
 #[test]
 fn response_links_must_be_absolute_http_urls() {
-    assert!(validate_response_url("https://files.example/a", "public link").is_ok());
-    assert!(validate_response_url("file:///tmp/secret", "public link").is_err());
-    assert!(validate_response_url("javascript:alert(1)", "public link").is_err());
-    assert!(validate_response_url("/relative", "public link").is_err());
+    assert!(web_link("https://files.example/a").is_ok());
+    assert!(web_link("file:///tmp/secret").is_err());
+    assert!(web_link("javascript:alert(1)").is_err());
+    assert!(web_link("/relative").is_err());
 }
 
 #[test]
-fn error_detail_truncation_preserves_utf8_boundaries() {
-    let body = "\u{00e9}".repeat(301);
-    let detail = body
-        .char_indices()
-        .nth(300)
-        .map_or(body.as_str(), |(boundary, _character)| &body[..boundary]);
+fn a_link_of_a_host_has_no_characters_that_a_terminal_would_run_or_hide() {
+    for (answer, link) in [
+        (
+            "https://files.example/a\ntouch /tmp/x\n",
+            "https://files.example/atouch%20/tmp/x",
+        ),
+        ("https://files.example/a\r\tb", "https://files.example/ab"),
+        (
+            "https://files.example/\u{202e}gnp.exe",
+            "https://files.example/%E2%80%AEgnp.exe",
+        ),
+        (
+            "https://files.example/a?b=\u{1b}[2J#\u{202e} c",
+            "https://files.example/a?b=%1B[2J#%E2%80%AE%20c",
+        ),
+    ] {
+        assert_eq!(web_link(answer).unwrap(), link);
+    }
 
-    assert_eq!(detail.chars().count(), 300);
+    assert!(web_link("https://files\u{202e}.example/a").is_err());
 }
 
 #[test]
@@ -490,16 +744,48 @@ fn generated_payload_retains_bytes() {
     assert_eq!(payload.bytes(), Some([1, 2, 3].as_slice()));
 }
 
+/// The answer comes in parts, and the host names its length, or not.
 #[test]
-fn response_body_is_bounded() {
-    let accepted = vec![0_u8; MAX_RESPONSE_BYTES];
-    let rejected = vec![0_u8; MAX_RESPONSE_BYTES + 1];
+fn the_answer_of_a_host_is_bounded() {
+    const RECEIPT: &str = r#"{"data":{"originalName":"a","size":3,"link":"https://files.example/a","deleteLink":""}}"#;
 
-    assert_eq!(
-        read_response_body(Cursor::new(accepted)).unwrap().len(),
-        MAX_RESPONSE_BYTES
-    );
-    assert!(read_response_body(Cursor::new(rejected)).is_err());
+    for (length, is_named) in [
+        (MAX_RESPONSE_BYTES, true),
+        (MAX_RESPONSE_BYTES, false),
+        (MAX_RESPONSE_BYTES + 1, true),
+        (MAX_RESPONSE_BYTES + 1, false),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/upload", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let named = if is_named {
+                format!("Content-Length: {length}\r\n")
+            } else {
+                String::new()
+            };
+
+            let padding = " ".repeat(length - RECEIPT.len());
+
+            read_upload_request(&mut stream);
+            // The client hangs up as soon as it has heard enough.
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\n{named}Connection: close\r\n\r\n{RECEIPT}{padding}"
+            );
+        });
+        let answer = client_for(&endpoint, None).upload(small_payload(), 0);
+
+        server.join().unwrap();
+
+        if length > MAX_RESPONSE_BYTES {
+            let error = format!("{:#}", answer.unwrap_err());
+
+            assert!(error.contains("exceeded 65536 bytes"), "{error}");
+        } else {
+            assert_eq!(answer.unwrap().link, "https://files.example/a");
+        }
+    }
 }
 
 #[test]
@@ -552,6 +838,21 @@ fn generated_copies_never_replace_an_existing_capture() {
     assert_eq!(std::fs::read(second).unwrap(), [1, 2, 3]);
 }
 
+/// The folder can be open to everybody, and a screen can show anything.
+#[cfg(unix)]
+#[test]
+fn a_saved_capture_can_only_be_read_by_its_owner() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut payload =
+        UploadPayload::from_bytes(vec![1], "sample.png".to_owned(), "image/png".to_owned());
+    let path = payload.save_generated_copy(directory.path()).unwrap();
+    let mode = std::fs::metadata(path).unwrap().permissions().mode();
+
+    assert_eq!(mode & 0o777, 0o600);
+}
+
 #[test]
 fn generated_file_payload_can_be_stored_after_its_source_is_removed() {
     let source_directory = tempfile::tempdir().unwrap();
@@ -586,4 +887,32 @@ fn generated_reader_is_rewound_after_each_local_copy() {
 
     assert_eq!(std::fs::read(first).unwrap(), [4, 5, 6]);
     assert_eq!(std::fs::read(second).unwrap(), [4, 5, 6]);
+}
+
+/// The host answers with nothing but a link, so the record gets what the host has published.
+#[test]
+fn a_receipt_without_an_end_says_what_the_host_promises() {
+    for (kind, words) in [
+        (UploaderKind::Uguu, "3 hours (host policy)"),
+        (UploaderKind::Litterbox, "12 hours (requested)"),
+        (UploaderKind::Catbox, "2 years without access"),
+    ] {
+        let target = UploadTarget {
+            kind,
+            litterbox_retention: LitterboxRetention::TwelveHours,
+            ..UploadTarget::default()
+        };
+        let client = UploadClient::for_target(&target, &UploadRoute::Direct).unwrap();
+        let receipt = client
+            .receipt(
+                b"https://files.example/capture.png",
+                providers::ResponseMetadata {
+                    filename: "capture.png".to_owned(),
+                    size_bytes: 42,
+                },
+            )
+            .unwrap();
+
+        assert_eq!(receipt.expires_at, words);
+    }
 }

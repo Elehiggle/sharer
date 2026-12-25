@@ -1,27 +1,35 @@
 //! Region recording into a temporary WebP or MP4 file.
 
 use std::{
-    io::{Seek, Write},
+    fs::File,
+    io::{ErrorKind, Seek as _, SeekFrom},
     sync::mpsc::{Receiver, RecvTimeoutError},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
+use image::DynamicImage;
 use sharer::{
     capture::{DesktopRegion, RegionCapturer, recording_frame_bytes},
     config::{CaptureResolution, RecordingFormat},
     upload::UploadPayload,
     validate_recording_fps,
 };
-use webp_animation::{Encoder, EncoderOptions, EncodingConfig};
 
+pub(crate) mod cover;
 pub(crate) mod ffmpeg;
 mod mp4;
 mod webp;
 
-use webp::WebpWriter;
+use self::{cover::Cover, webp::WebpWriter};
+
+use crate::naming;
 
 const UNEXPECTED_FRAME_SIZE: &str = "screen capture returned an unexpected recording size";
+/// A shorter recording says little about how fast the next ones will be.
+const SHORTEST_JUDGED: Duration = Duration::from_secs(2);
+/// Browsers show a frame of at most 10 milliseconds for 100.
+const SHORTEST_FRAME: Duration = Duration::from_millis(12);
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RecordingSettings {
@@ -30,6 +38,7 @@ pub(super) struct RecordingSettings {
     pub(super) max_bytes: u64,
     pub(super) format: RecordingFormat,
     pub(super) capture_resolution: CaptureResolution,
+    pub(super) shows_pointer: bool,
 }
 
 pub(super) struct RecordedCapture {
@@ -47,56 +56,92 @@ pub(super) fn capture_region(
     validate_recording_fps(settings.frames_per_second)?;
     sharer::validate_recording_seconds(settings.max_seconds)?;
 
-    let capturer = RegionCapturer::new_for_recording(region, settings.capture_resolution)?;
+    let mut capturer = RegionCapturer::new(
+        region,
+        settings.capture_resolution,
+        settings.shows_pointer,
+        now,
+    )?;
+    let extent = capturer.dimensions();
+    let callbacks = RecordingCallbacks {
+        now,
+        capture: || capturer.capture_rgba(),
+    };
 
     match settings.format {
         RecordingFormat::Webp => {
             let output =
                 tempfile::tempfile().context("failed to create a temporary recording file")?;
-            let writer = WebpWriter::new(output, capturer.dimensions(), settings.max_bytes)?;
+            let writer = WebpWriter::new(output, extent, settings.max_bytes)?;
 
-            capture_with_writer(writer, &capturer, stop, filename_stem, settings, now)
+            record(writer, stop, filename_stem, settings, callbacks)
         }
 
         RecordingFormat::Mp4 => {
-            let writer = mp4::Mp4Writer::new(
-                capturer.dimensions(),
-                settings.frames_per_second,
-                settings.max_bytes,
-            )?;
+            let writer =
+                mp4::Mp4Writer::new(extent, settings.frames_per_second, settings.max_bytes)?;
 
-            capture_with_writer(writer, &capturer, stop, filename_stem, settings, now)
+            record(writer, stop, filename_stem, settings, callbacks)
         }
     }
 }
 
-fn capture_with_writer<W>(
+/// Record until something ends it, and make a named file of what there is.
+fn record<W, N, C>(
     writer: W,
-    capturer: &RegionCapturer,
     stop: &Receiver<()>,
     filename_stem: &str,
     settings: RecordingSettings,
-    now: fn() -> Instant,
+    callbacks: RecordingCallbacks<N, C>,
 ) -> Result<RecordedCapture>
 where
-    W: FrameWriter,
-    W::Output: std::io::Read + Seek + Send + 'static,
+    W: FrameWriter<Output = File>,
+    N: FnMut() -> Instant,
+    C: FnMut() -> Result<Option<Vec<u8>>>,
 {
-    let animation = record_frames(
+    let RecordingCallbacks { now, mut capture } = callbacks;
+    let extent = writer.dimensions();
+    let mut first = None;
+    let mut animation = record_frames(
         writer,
         stop,
         settings,
         RecordingCallbacks {
             now,
-            capture: || capturer.capture_rgba(),
+            capture: || {
+                let frame = capture()?;
+
+                // A WebP shows its first frame wherever a picture is shown.
+                if settings.format == RecordingFormat::Mp4 && first.is_none() {
+                    first = frame
+                        .as_deref()
+                        .and_then(|frame| cover::reduced(frame, extent));
+                }
+
+                Ok(frame)
+            },
         },
     )?;
-    let warning = animation.stopped_at_limit.then(|| {
-        format!(
-            "recording stopped at the {} GiB file limit",
+    let warning = match &animation.ending {
+        Ending::Requested => animation.pace.warning(settings.frames_per_second),
+
+        Ending::FileLimit => Some(format!(
+            "The recording reached the {} GB size limit and stopped",
             settings.max_bytes / (1024 * 1024 * 1024)
-        )
-    });
+        )),
+
+        Ending::Failed(error) => Some(ended_early(error)),
+    };
+
+    // A frame that did not fit on the drive may have left a part of itself at the end.
+    animation
+        .output
+        .set_len(animation.length)
+        .context("failed to complete the temporary recording file")?;
+
+    if let Some(first) = first {
+        add_cover(&mut animation, &first, extent, settings.max_bytes)?;
+    }
 
     let (extension, mime) = match settings.format {
         RecordingFormat::Webp => ("webp", "image/webp"),
@@ -107,17 +152,98 @@ where
         payload: UploadPayload::from_reader(
             animation.output,
             animation.length,
-            format!("{filename_stem}-recording.{extension}"),
+            format!("{}.{extension}", naming::recording_stem(filename_stem)),
             mime.to_owned(),
         ),
         warning,
     })
 }
 
+/// Let the lists show what is in a video. A file that has no room for that stays as it is.
+fn add_cover(
+    animation: &mut RecordedAnimation<File>,
+    first: &DynamicImage,
+    extent: (u32, u32),
+    max_bytes: u64,
+) -> Result<()> {
+    let length = animation.length;
+    // H.264 needs pairs of lines, so the recorder fills up what is odd.
+    let extent = (extent.0.next_multiple_of(2), extent.1.next_multiple_of(2));
+    let added = Cover::new(first, extent, animation.pace.duration)
+        .and_then(|cover| cover::append(&mut animation.output, length, max_bytes, &cover));
+
+    match added {
+        Ok(longer) => animation.length = longer,
+        // The recording is worth more than its picture.
+        Err(_) => animation.output.set_len(length)?,
+    }
+
+    animation.output.seek(SeekFrom::Start(0))?;
+
+    Ok(())
+}
+
 struct RecordedAnimation<W> {
     output: W,
     length: u64,
-    stopped_at_limit: bool,
+    ending: Ending,
+    pace: Pace,
+}
+
+/// How fast a recording really was.
+#[derive(Clone, Copy, Debug, Default)]
+struct Pace {
+    /// How often the screen was looked at, and the recording shows what was there.
+    frames: u32,
+    duration: Duration,
+}
+
+impl Pace {
+    /// Say if the recording is clearly less smooth than it was meant to be.
+    fn warning(self, wanted: u32) -> Option<String> {
+        let rate = f64::from(self.frames) / self.duration.as_secs_f64().max(1.0);
+
+        if self.duration < SHORTEST_JUDGED || rate >= f64::from(wanted) * 0.75 {
+            return None;
+        }
+
+        // The other format would not always help. Which one is faster depends on the computer.
+        Some(format!(
+            "Recorded at {:.0} instead of {wanted} fps. A smaller region is faster",
+            rate.max(1.0)
+        ))
+    }
+}
+
+/// What became of a recording that is shorter than it should be.
+fn ended_early(error: &anyhow::Error) -> String {
+    let is_full = error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|cause| {
+            matches!(
+                cause.kind(),
+                ErrorKind::StorageFull | ErrorKind::QuotaExceeded
+            )
+        })
+        // FFmpeg writes its own file and can only tell.
+        || format!("{error:#}").contains("No space left on device");
+
+    if is_full {
+        "The recording ended early: the drive for temporary files is full".to_owned()
+    } else {
+        format!("The recording ended early: {error:#}")
+    }
+}
+
+/// Why a recording that has produced a file is over.
+#[derive(Debug)]
+enum Ending {
+    /// The user stopped it, or its time was up.
+    Requested,
+    FileLimit,
+    /// A frame could not be captured or written. The file holds everything before that.
+    Failed(anyhow::Error),
 }
 
 struct RecordingCallbacks<N, C> {
@@ -125,37 +251,37 @@ struct RecordingCallbacks<N, C> {
     capture: C,
 }
 
+/// A recording that is complete, or as much of it as could be written.
+struct Finished<W> {
+    output: W,
+    length: u64,
+    /// Why the end of it is missing, if it is.
+    ending: Ending,
+}
+
+/// What became of a frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Added {
+    /// The recording shows it.
+    Kept,
+    /// The encoder is still busy with the ones before.
+    Skipped,
+    /// The file has no room for it, and none for later ones.
+    Full,
+}
+
 trait FrameWriter {
     type Output;
 
     fn dimensions(&self) -> (u32, u32);
 
-    fn add_rgba(&mut self, image: Vec<u8>, timestamp: i32) -> Result<bool>;
+    /// Add the next frame. Without an `image`, it shows the same as the one before.
+    ///
+    /// The writer may encode it later. A failure is then the one of an earlier frame.
+    fn add_rgba(&mut self, image: Option<Vec<u8>>, timestamp: i32) -> Result<Added>;
 
-    fn finish(self, timestamp: i32) -> Result<(Self::Output, u64)>;
-}
-
-impl<W> FrameWriter for WebpWriter<W>
-where
-    W: Write + Seek,
-{
-    type Output = W;
-
-    fn dimensions(&self) -> (u32, u32) {
-        self.dimensions()
-    }
-
-    fn add_rgba(&mut self, image: Vec<u8>, timestamp: i32) -> Result<bool> {
-        let data = encode_frame(self.dimensions(), &image)?;
-
-        drop(image);
-
-        self.add_frame(&data, timestamp)
-    }
-
-    fn finish(self, timestamp: i32) -> Result<(W, u64)> {
-        self.finish(timestamp)
-    }
+    /// Close the file. What is complete is kept even if the end could not be written.
+    fn finish(self, timestamp: i32) -> Result<Finished<Self::Output>>;
 }
 
 fn record_frames<W, N, C>(
@@ -167,7 +293,7 @@ fn record_frames<W, N, C>(
 where
     W: FrameWriter,
     N: FnMut() -> Instant,
-    C: FnMut() -> Result<Vec<u8>>,
+    C: FnMut() -> Result<Option<Vec<u8>>>,
 {
     let RecordingCallbacks {
         mut now,
@@ -187,7 +313,8 @@ where
         .context("recording duration is too long")?;
     let mut next_frame = started;
     let mut last_timestamp: Option<i32> = None;
-    let mut stopped_at_limit = false;
+    let mut ending = Ending::Requested;
+    let mut pace = Pace::default();
 
     loop {
         let current_time = now();
@@ -206,20 +333,40 @@ where
 
             None => 0,
         };
-        let image = capture().context("failed to capture a recording frame")?;
+        let image = match capture_frame(frame_bytes, &mut capture) {
+            Ok(image) => image,
 
-        anyhow::ensure!(image.len() == frame_bytes, UNEXPECTED_FRAME_SIZE);
+            Err(error) if last_timestamp.is_none() => {
+                return Err(error.context("failed to capture a recording frame"));
+            }
 
-        // Each encoder sees one bounded frame. Completed frames live in the temporary
-        // file, so neither encoding nor finalization retains the entire recording.
-        if !writer.add_rgba(image, timestamp)? {
-            anyhow::ensure!(
-                last_timestamp.is_some(),
-                "recording frame exceeds the file limit"
-            );
-            stopped_at_limit = true;
+            Err(error) => {
+                ending = Ending::Failed(error);
 
-            break;
+                break;
+            }
+        };
+
+        // Encoders hold a few bounded frames. Completed ones live in the temporary file, so
+        // neither encoding nor finalization retains the entire recording.
+        match writer.add_rgba(image, timestamp) {
+            Ok(Added::Kept) => pace.frames += 1,
+
+            Ok(Added::Skipped) => {}
+
+            Ok(Added::Full) => {
+                ending = Ending::FileLimit;
+
+                break;
+            }
+
+            Err(error) if last_timestamp.is_none() => return Err(error),
+
+            Err(error) => {
+                ending = Ending::Failed(error);
+
+                break;
+            }
         }
 
         last_timestamp = Some(timestamp);
@@ -227,13 +374,16 @@ where
         next_frame = next_frame
             .checked_add(frame_interval)
             .context("recording duration is too long")?;
+        let earliest = current_time + SHORTEST_FRAME;
         let current_time = now();
 
-        if next_frame < current_time {
+        // A frame that is a little late is followed by one that is on time again. Without that,
+        // timers that wake up late would add up to a lower frame rate.
+        if next_frame + frame_interval < current_time {
             next_frame = current_time;
         }
 
-        let next_wake = next_frame.min(deadline);
+        let next_wake = next_frame.max(earliest).min(deadline);
 
         match stop.recv_timeout(next_wake.saturating_duration_since(current_time)) {
             Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
@@ -241,41 +391,65 @@ where
         }
     }
 
-    let final_timestamp =
-        duration_timestamp(now().min(deadline).saturating_duration_since(started))?.max(
-            last_timestamp
-                .context("recording produced no frames")?
-                .checked_add(1)
-                .context("recording duration is too long")?,
-        );
-    let (output, length) = writer.finish(final_timestamp)?;
+    pace.duration = now().min(deadline).saturating_duration_since(started);
+
+    let final_timestamp = duration_timestamp(pace.duration)?.max(
+        last_timestamp
+            .context("recording produced no frames")?
+            .checked_add(1)
+            .context("recording duration is too long")?,
+    );
+    let Finished {
+        output,
+        length,
+        ending,
+    } = close(writer, final_timestamp, ending)?;
 
     Ok(RecordedAnimation {
         output,
         length,
-        stopped_at_limit,
+        ending,
+        pace,
     })
 }
 
-fn encode_frame(dimensions: (u32, u32), image: &[u8]) -> Result<webp_animation::WebPData> {
-    // Enforce the bound before the native encoder allocates its canvas and scratch buffers.
+/// Finish a recording that ended for the given reason.
+///
+/// A failure counts more than a full file, and the first failure more than a later one.
+fn close<W>(writer: W, timestamp: i32, ending: Ending) -> Result<Finished<W::Output>>
+where
+    W: FrameWriter,
+{
+    let finished = match (writer.finish(timestamp), ending) {
+        (Ok(finished), ending) => Finished {
+            ending: match (ending, finished.ending) {
+                (Ending::Failed(error), _) | (_, Ending::Failed(error)) => Ending::Failed(error),
+                (Ending::FileLimit, _) | (_, Ending::FileLimit) => Ending::FileLimit,
+                (Ending::Requested, Ending::Requested) => Ending::Requested,
+            },
+            ..finished
+        },
+
+        // Without a file, what went wrong first explains more than what followed from it.
+        (Err(_), Ending::Failed(error)) | (Err(error), _) => return Err(error),
+    };
+
+    Ok(finished)
+}
+
+fn capture_frame(
+    expected_bytes: usize,
+    capture: &mut impl FnMut() -> Result<Option<Vec<u8>>>,
+) -> Result<Option<Vec<u8>>> {
+    let image = capture()?;
+
     anyhow::ensure!(
-        image.len() == recording_frame_bytes(dimensions)?,
+        image
+            .as_ref()
+            .is_none_or(|image| image.len() == expected_bytes),
         UNEXPECTED_FRAME_SIZE
     );
-    let options = EncoderOptions {
-        encoding_config: Some(EncodingConfig::new_lossy(80.0)),
-        ..EncoderOptions::default()
-    };
-    let mut encoder = Encoder::new_with_options(dimensions, options)
-        .context("failed to initialize the WebP recorder")?;
-
-    encoder
-        .add_frame(image, 0)
-        .context("failed to encode a recording frame")?;
-    encoder
-        .finalize(1)
-        .context("failed to finish a recording frame")
+    Ok(image)
 }
 
 fn duration_timestamp(elapsed: Duration) -> Result<i32> {

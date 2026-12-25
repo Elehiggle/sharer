@@ -1,0 +1,218 @@
+//! One press does one thing, and it is what the control under the pointer says.
+
+use std::time::Duration;
+
+use gpui_kit::{ElementId, Pixels, Point, TestAppContext, test::TestQueryExt as _};
+use sharer::history::HistoryEntry;
+
+use super::{harness::TestApp, setup::click};
+use crate::app::{
+    desktop::Desktop,
+    state::{HistoryLoad, Page, SettingsSection, Work},
+};
+
+fn place(app: &mut TestApp<'_>, id: impl Into<ElementId>) -> Point<Pixels> {
+    app.find(id).bounds().center()
+}
+
+fn press(app: &mut TestApp<'_>, place: Point<Pixels>, click_count: usize) {
+    app.with(|window, cx| click(window, place, click_count, cx));
+    app.settle();
+}
+
+/// A list with records, the newest first.
+fn history(app: &mut TestApp<'_>, count: i64) -> Vec<i64> {
+    let records: Vec<_> = (0..count)
+        .map(|index| {
+            let name = format!("capture-{index}.png");
+
+            HistoryEntry {
+                created_at: 1_700_000_000 - index * 60,
+                ..HistoryEntry::local(name.clone(), 2048, &app.test.file(&name))
+            }
+        })
+        .collect();
+    let ids = app.test.archive(&records);
+
+    app.change(Desktop::retry_history);
+    app.answer_history();
+    app.change(|desktop| desktop.show_page(Page::History));
+    ids
+}
+
+fn of(kind: &'static str, id: i64) -> ElementId {
+    (kind, id.unsigned_abs()).into()
+}
+
+#[gpui_kit::test]
+fn a_double_click_in_a_menu_does_not_answer_its_question(cx: &mut TestAppContext) {
+    let mut app = TestApp::open(cx);
+    let ids = history(&mut app, 3);
+
+    app.click(of("history-more", ids[0]));
+
+    let entry = (0..20_usize)
+        .rev()
+        .find(|place| app.shows(("menu-entry", *place)))
+        .unwrap_or_default();
+    let entry = place(&mut app, ("menu-entry", entry));
+
+    press(&mut app, entry, 1);
+
+    let answer = place(&mut app, "confirmation-accept");
+
+    press(&mut app, answer, 2);
+    assert!(
+        app.state(|state| state.confirmation.is_some()),
+        "nobody has read it"
+    );
+
+    press(&mut app, answer, 1);
+    assert!(app.state(|state| state.confirmation.is_none()));
+}
+
+#[gpui_kit::test]
+fn a_double_click_on_a_recent_capture_only_shows_it(cx: &mut TestAppContext) {
+    let mut app = TestApp::open(cx);
+    let ids = history(&mut app, 3);
+
+    app.change(|desktop| desktop.show_page(Page::Capture));
+
+    let row = place(&mut app, of("recent", ids[2]));
+
+    press(&mut app, row, 1);
+
+    while app.test.jobs.try_recv().is_ok() {}
+
+    let upload = place(&mut app, "upload-result");
+
+    press(&mut app, upload, 2);
+    assert!(app.test.jobs.try_recv().is_err(), "nobody wanted a link");
+}
+
+/// Whoever goes on pressing after a wrong upload has begun wants it to stop.
+#[gpui_kit::test]
+fn a_button_that_has_just_come_up_can_be_pressed_after_a_moment(cx: &mut TestAppContext) {
+    let mut app = TestApp::open(cx);
+    let ids = history(&mut app, 3);
+
+    app.change(|desktop| desktop.show_page(Page::Capture));
+    app.click(of("recent", ids[2]));
+
+    let upload = place(&mut app, "upload-result");
+
+    press(&mut app, upload, 1);
+
+    let cancel = place(&mut app, "cancel-upload");
+
+    for click_count in [2, 3] {
+        press(&mut app, cancel, click_count);
+        assert!(app.offers("cancel-upload"), "press {click_count}");
+    }
+
+    app.wait(Duration::from_secs(1));
+    press(&mut app, cancel, 4);
+    assert!(!app.offers("cancel-upload"));
+
+    // The next one would begin the same upload once more.
+    app.change(|desktop| desktop.state.work = Work::Idle);
+    app.wait(Duration::from_secs(1));
+
+    while app.test.jobs.try_recv().is_ok() {}
+
+    press(&mut app, upload, 5);
+    assert!(app.test.jobs.try_recv().is_err());
+}
+
+#[gpui_kit::test]
+fn a_double_click_on_a_button_of_a_row_does_not_open_the_row(cx: &mut TestAppContext) {
+    let mut app = TestApp::open(cx);
+    let ids = history(&mut app, 3);
+    let copy = place(&mut app, of("history-copy", ids[1]));
+
+    press(&mut app, copy, 1);
+    press(&mut app, copy, 2);
+    assert_eq!(app.state(|state| state.page), Page::History);
+    assert_eq!(
+        app.find(of("history-row", ids[1])).selected(),
+        Some(true),
+        "the button is about this row"
+    );
+}
+
+#[gpui_kit::test]
+fn whoever_cancels_a_check_presses_no_record_below_it(cx: &mut TestAppContext) {
+    let mut app = TestApp::open(cx);
+    let ids = history(&mut app, 40);
+
+    app.click(of("history-row", ids[0]));
+    app.change(|desktop| desktop.state.history.load = HistoryLoad::Checking);
+    app.wait(Duration::from_millis(320));
+    app.click("cancel-search");
+    app.change(Desktop::retry_history);
+    app.answer_history();
+    assert_eq!(
+        app.find(of("history-row", ids[0])).selected(),
+        Some(true),
+        "the same record is chosen"
+    );
+}
+
+/// The settings in a window that is too low for them, with a change that is not saved.
+fn low_settings(app: &mut TestApp<'_>) {
+    app.resize((860., 600.));
+    app.change(|desktop| {
+        desktop.show_page(Page::Settings);
+        desktop.show_settings(SettingsSection::General);
+    });
+    app.change(|desktop| desktop.edit_settings(|draft| draft.privacy.remove_exif ^= true));
+    assert!(app.shows("save-settings"));
+}
+
+/// Press a control as the toolkit does it for assistive technology: at its middle, in one go.
+fn ask_for(app: &mut TestApp<'_>, place: Point<Pixels>) {
+    press(app, place, 1);
+    app.settle();
+    app.settle();
+}
+
+#[gpui_kit::test]
+fn what_is_out_of_view_can_be_pressed_through_accessibility(cx: &mut TestAppContext) {
+    let mut app = TestApp::open(cx);
+
+    low_settings(&mut app);
+
+    for control in ["show-notifications", "sound"] {
+        let before = app.state(|state| format!("{:?}", state.settings.draft));
+        let hidden = place(&mut app, control);
+
+        ask_for(&mut app, hidden);
+        assert!(app.state(|state| state.settings.dirty), "{control}: saved");
+        assert_ne!(
+            app.state(|state| format!("{:?}", state.settings.draft)),
+            before,
+            "{control}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn what_lies_over_the_hidden_part_can_still_be_pressed(cx: &mut TestAppContext) {
+    let mut app = TestApp::open(cx);
+
+    low_settings(&mut app);
+
+    let save = place(&mut app, "save-settings");
+
+    ask_for(&mut app, save);
+    assert!(app.state(|state| !state.settings.dirty), "saved");
+
+    // Now there is something above the column as well.
+    app.press("end");
+    app.settle();
+
+    let tab = app.with(|window, _| window.find_by_label("History").bounds().center());
+
+    ask_for(&mut app, tab);
+    assert_eq!(app.state(|state| state.page), Page::History);
+}
