@@ -6,14 +6,18 @@ use std::{
 };
 
 use gpui_kit::{
-    App, AppContext as _, ElementId, MouseButton, Pixels, Point, SharedString, TestAppContext,
-    VisualTestContext, WeakEntity, Window, WindowHandle,
+    App, AppContext as _, ElementId, InputEvent as _, MouseButton, MouseExitEvent, MouseMoveEvent,
+    Pixels, Point, SharedString, TestAppContext, VisualTestContext, WeakEntity, Window,
+    WindowHandle,
     base::test_support::texts,
     component::Root,
-    px, size,
+    point, px, size,
     test::{ElementSnapshot, TestEventExt as _, TestQueryExt as _, TestWindowExt},
 };
-use sharer::{config::AppConfig, presentation::by_system};
+use sharer::{
+    config::{AppConfig, ShortcutConfig},
+    presentation::by_system,
+};
 
 use crate::{
     app::{
@@ -36,7 +40,19 @@ use crate::{
 
 /// The shortcut that leads to the search of the history.
 pub(super) const SEARCH: &str = by_system("cmd-f", "ctrl-f");
-const SELECT_ALL: &str = by_system("cmd-a", "ctrl-a");
+pub(super) const SELECT_ALL: &str = by_system("cmd-a", "ctrl-a");
+
+/// Shortcuts that every system writes in the same way, unlike its defaults.
+///
+/// Each capture has other ones, so that a text with the wrong keys is found.
+pub(super) fn plain_shortcuts(config: &mut AppConfig) {
+    config.shortcuts = ShortcutConfig {
+        region: "control+shift+F8".to_owned(),
+        recording: "control+shift+F9".to_owned(),
+        screen: "control+shift+F10".to_owned(),
+        clipboard: String::new(),
+    };
+}
 
 /// An open main window with its controller.
 pub(super) struct TestApp<'a> {
@@ -124,6 +140,14 @@ impl<'a> TestApp<'a> {
         let card = self.cx.update(|cx| card_size(cx));
 
         self.window = self.cx.open_window(card, |window, cx| {
+            // A test begins with the pointer in the corner, and a card waits for it on a Mac.
+            let elsewhere = MouseMoveEvent {
+                position: point(px(-1.), px(-1.)),
+                ..MouseMoveEvent::default()
+            };
+
+            window.dispatch_event(elsewhere.to_platform_input(), cx);
+
             let view = cx.new(|cx| SlipView::new(desktop, SlipFrame::Native, window, cx));
 
             Root::new(view, window, cx)
@@ -245,6 +269,20 @@ impl<'a> TestApp<'a> {
         self.with(|window, cx| window.pointer_move(place, None, cx));
         self.with(|window, cx| window.pointer_down(place, MouseButton::Left, cx));
         self.with(|window, cx| window.pointer_up(place, MouseButton::Left, cx));
+        self.settle();
+    }
+
+    /// Let the pointer rest on something.
+    pub(super) fn point_at(&mut self, id: &'static str) {
+        self.with(|window, cx| window.hover(id, cx));
+        self.settle();
+    }
+
+    /// Take the pointer out of the window.
+    pub(super) fn point_elsewhere(&mut self) {
+        let exit = MouseExitEvent::default().to_platform_input();
+
+        self.with(|window, cx| window.dispatch_event(exit, cx));
         self.settle();
     }
 

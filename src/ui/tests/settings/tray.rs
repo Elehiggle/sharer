@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use gpui_kit::TestAppContext;
+use sharer::presentation::TRAY;
 
 use super::{bar, click, explanation, on};
 use crate::app::{
@@ -26,11 +27,11 @@ fn a_desktop_without_a_tray_is_offered_nothing_that_needs_one(cx: &mut TestAppCo
     assert!(!app.offers("keep-running"));
     assert_eq!(
         explanation(&mut app, "Keep running when the window is closed"),
-        "This desktop has no tray, so closing the window quits ShareR."
+        format!("This desktop has no {TRAY}, so closing the window quits ShareR.")
     );
     assert_eq!(
         explanation(&mut app, "Start at login"),
-        "Opens the window, because this desktop has no tray."
+        format!("Opens the window, because this desktop has no {TRAY}.")
     );
     assert_eq!(
         explanation(&mut app, "Show a notification after a capture"),

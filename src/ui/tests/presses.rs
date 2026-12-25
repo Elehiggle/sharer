@@ -5,7 +5,7 @@ use std::time::Duration;
 use gpui_kit::{ElementId, Pixels, Point, TestAppContext, test::TestQueryExt as _};
 use sharer::history::HistoryEntry;
 
-use super::{harness::TestApp, setup::click};
+use super::{capture::refuse_capture, harness::TestApp, setup::click};
 use crate::app::{
     desktop::Desktop,
     state::{HistoryLoad, Page, SettingsSection, Work},
@@ -69,6 +69,48 @@ fn a_double_click_in_a_menu_does_not_answer_its_question(cx: &mut TestAppContext
 
     press(&mut app, answer, 1);
     assert!(app.state(|state| state.confirmation.is_none()));
+}
+
+/// The capture without a file and the unsaved settings each have a question of their own.
+#[gpui_kit::test]
+fn a_double_click_answers_only_one_of_two_questions(cx: &mut TestAppContext) {
+    let mut app = TestApp::open(cx);
+
+    refuse_capture(&mut app);
+    app.change(|desktop| {
+        desktop.show_page(Page::Settings);
+        desktop.edit_settings(|draft| draft.privacy.remove_exif ^= true);
+    });
+    app.change(Desktop::quit_requested);
+    assert!(app.says("Quit without this capture?"));
+
+    let first = place(&mut app, "confirmation-accept");
+
+    press(&mut app, first, 1);
+    assert!(app.says("Save your changes before you quit?"));
+
+    let second = place(&mut app, "confirmation-accept");
+
+    press(&mut app, second, 2);
+    assert!(
+        app.state(|state| state.settings.dirty),
+        "nobody has read it"
+    );
+}
+
+#[gpui_kit::test]
+fn a_double_click_on_a_link_that_ends_does_not_upload(cx: &mut TestAppContext) {
+    let mut app = TestApp::open(cx);
+
+    app.show_uploaded_capture();
+
+    let link = place(&mut app, "open-link");
+
+    press(&mut app, link, 1);
+    app.change(|desktop| desktop.state.latest.receipt.link_ends_at = Some(1));
+    press(&mut app, link, 2);
+    assert!(app.offers("upload-result"));
+    assert!(app.test.jobs.try_recv().is_err());
 }
 
 #[gpui_kit::test]

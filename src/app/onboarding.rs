@@ -73,8 +73,17 @@ impl Desktop {
 
         let was_complete = self.config.behavior.onboarding_complete;
         let was_reset = self.state.wizard.reset;
+        let mut known = self.config.clone();
 
-        match self.apply_settings(next) {
+        // The setup asks about uploads, so its answer counts even if it is the same as before.
+        known.behavior.auto_upload_captures = !next.behavior.auto_upload_captures;
+
+        // The chosen host counts in the same way, also if it is only for the button "Upload".
+        if self.state.wizard.provider.is_some() {
+            known.uploader_kind = other_than(next.uploader_kind);
+        }
+
+        match self.apply_answers(next, &known) {
             Ok(()) => {
                 if was_complete {
                     self.tell(self.finished_again(was_reset));
@@ -250,6 +259,15 @@ impl Desktop {
             settings::wizard_state(&self.config, false, revision)
         };
         self.state.wizard.visible = true;
+    }
+}
+
+/// Any other host. Compared with it, `chosen` is always a change.
+fn other_than(chosen: UploaderKind) -> UploaderKind {
+    if chosen == UploaderKind::Uguu {
+        UploaderKind::Catbox
+    } else {
+        UploaderKind::Uguu
     }
 }
 

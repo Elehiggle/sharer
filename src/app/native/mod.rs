@@ -39,7 +39,8 @@ pub(super) use self::platform::{
 };
 #[cfg(target_os = "linux")]
 pub(super) use self::platform::{
-    gtk_thread, open_with_default_program, process_status, retry_in_software, watch_legibility,
+    can_retry_in_software, gtk_thread, open_with_default_program, process_status,
+    retry_in_software, watch_legibility,
 };
 
 /// What this desktop lets a program do.
@@ -58,6 +59,21 @@ pub(super) fn abilities(cx: &App) -> Abilities {
 /// What this system was asked for, so that its programs are easier to read.
 pub(crate) fn legibility(cx: &App) -> Legibility {
     platform::legibility(cx)
+}
+
+/// The key of a region selection that was down before this window got the keyboard.
+///
+/// All systems but X11 say of every repetition that it is one, so nobody has to ask them.
+pub(crate) fn held_key(window: &Window) -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    return platform::held_key(window);
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = window;
+
+        None
+    }
 }
 
 /// Let the system draw its part of a window for the appearance that `ShareR` uses.

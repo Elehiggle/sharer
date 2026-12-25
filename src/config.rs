@@ -389,10 +389,39 @@ impl AppConfig {
         self.write_preferences(storage)
     }
 
+    /// Change the settings as they are stored now, or the defaults, and return the result.
+    ///
+    /// No other process can save its own settings in between, so none of them get lost.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `change` fails, or when its result is not valid or not committed.
+    pub fn update(
+        storage: &impl Storage,
+        change: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<Self> {
+        let mut config = Self::default();
+
+        storage.update(CONFIG_KEY, |stored| {
+            if let Some(stored) = stored {
+                config = Self::decoded(&stored)?;
+            }
+
+            change(&mut config)?;
+            config.validate()?;
+            config.encoded()
+        })?;
+
+        Ok(config)
+    }
+
     /// Persist what is different from `known`, and keep everything else as it is stored now.
     ///
     /// Another process may have changed the settings since `known` was loaded.
     /// `ShareR --init` does that: its host and its key stay, and the next start finds them.
+    /// Another host gives way to the one in `self` only if that is a new choice.
+    /// It is one as well if every capture is uploaded there from now on.
+    /// A newer key for the same host stays.
     ///
     /// # Errors
     ///
@@ -558,11 +587,14 @@ impl AppConfig {
         next.forget_unused_endpoint();
         known.forget_unused_endpoint();
         // How long files stay there does not make it another host.
-        let has_new_host = next.upload_target()
+        let has_new_connection = next.upload_target()
             != UploadTarget {
                 litterbox_retention: next.litterbox_retention,
-                ..known.upload_target()
+                ..known.upload_target_for(next.uploader_kind)
             };
+        // Whoever wants every capture uploaded has said so about the host that is shown here.
+        let agrees = next.behavior.auto_upload_captures && !known.behavior.auto_upload_captures;
+        let is_chosen = agrees || next.uploader_kind != known.uploader_kind;
 
         let [next, known, merged] = [&next, &known, stored].map(serde_json::to_value);
         let (next, known, mut merged) = (next?, known?, merged?);
@@ -583,7 +615,16 @@ impl AppConfig {
 
         let mut merged = serde_json::from_value::<Self>(merged)?;
 
-        if has_new_host {
+        if is_chosen {
+            merged.uploader_kind = self.uploader_kind;
+            merged.behavior.auto_upload_captures = self.behavior.auto_upload_captures;
+        }
+
+        // The key of the same host may be a newer one, and so it stays unless it is missing.
+        let kept = merged.upload_target();
+        let is_kept = kept.is_same_host(&self.upload_target()) && kept.validate().is_ok();
+
+        if has_new_connection || is_chosen && !is_kept {
             merged.take_host(self);
         }
 
@@ -596,6 +637,8 @@ impl AppConfig {
     fn take_host(&mut self, from: &Self) {
         let kind = from.uploader_kind;
 
+        // Consent to upload every capture there was given for this host, and for no other one.
+        self.behavior.auto_upload_captures = from.behavior.auto_upload_captures;
         self.uploader_kind = kind;
         self.uploader_credentials.set_for_provider(
             kind,

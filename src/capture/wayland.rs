@@ -16,8 +16,8 @@ use x11rb::protocol::{randr::ConnectionExt as _, xproto::ConnectionExt as _};
 
 use self::client::Compositor;
 use super::{
-    CropBounds, DesktopBounds, DesktopRegion, DisplayLayout, Pointer, WindowRegion,
-    exact_window_bounds,
+    ChosenRegion, CropBounds, DISPLAYS_CHANGED, DesktopBounds, DisplayLayout, Pointer,
+    WindowRegion, exact_window_bounds,
 };
 
 /// The displays of the running session, before their pictures are taken.
@@ -121,9 +121,9 @@ impl Session {
     }
 
     /// Follow one region, in the coordinates of [`Display::bounds`].
-    pub(super) fn record(mut self, region: DesktopRegion, pointer: Pointer) -> Result<Film> {
+    pub(super) fn record(mut self, chosen: &ChosenRegion, pointer: Pointer) -> Result<Film> {
         let displays = self.capture()?;
-        let (display, crop) = find(&displays, region)?;
+        let (display, crop) = find(&displays, chosen)?;
 
         Ok(Film {
             display,
@@ -163,22 +163,21 @@ impl Film {
     }
 }
 
-/// The display that has a region, and where the region is in its picture.
-fn find(displays: &[Display], region: DesktopRegion) -> Result<(usize, CropBounds)> {
-    let region = DesktopBounds {
-        x: region.x,
-        y: region.y,
-        width: region.width,
-        height: region.height,
-    };
+/// The display on which a region was chosen, and its place in the picture.
+///
+/// The place alone does not tell. It moves when a display before this one gets another size.
+fn find(displays: &[Display], chosen: &ChosenRegion) -> Result<(usize, CropBounds)> {
     let (index, display) = displays
         .iter()
         .enumerate()
-        .find(|(_, display)| super::intersect_bounds(display.bounds, region) == Some(region))
-        .context("the displays changed after the region was selected")?;
+        .find(|(_, display)| {
+            chosen.connector.as_deref() == Some(&display.name) && chosen.is_on(display.bounds)
+        })
+        .context(DISPLAYS_CHANGED)?;
     let (width, height) = display.picture.dimensions();
 
-    exact_window_bounds(display.bounds, region, width, height).map(|crop| (index, crop))
+    exact_window_bounds(display.bounds, chosen.region.bounds(), width, height)
+        .map(|crop| (index, crop))
 }
 
 fn cut(picture: &RgbaImage, part: CropBounds) -> RgbaImage {
@@ -353,6 +352,7 @@ fn around(one: DesktopBounds, other: DesktopBounds) -> DesktopBounds {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::DesktopRegion;
 
     const fn place(x: i32, y: i32, width: u32, height: u32) -> DesktopBounds {
         DesktopBounds {
@@ -370,6 +370,26 @@ mod tests {
 
             image::Rgba([byte(x), byte(y), 0, 255])
         })
+    }
+
+    fn displays<const COUNT: usize>(sizes: [(&str, u32, u32); COUNT]) -> Vec<Display> {
+        line_up(sizes.into_iter().map(|(name, width, height)| {
+            ((name.to_owned(), (width, height)), numbered(width, height))
+        }))
+    }
+
+    /// A region of 20 × 10 pixels that somebody has chosen on a display.
+    fn chosen(display: &Display, x: i32, y: i32) -> ChosenRegion {
+        ChosenRegion {
+            region: DesktopRegion {
+                x: display.bounds.x + x,
+                y: display.bounds.y + y,
+                width: 20,
+                height: 10,
+            },
+            display: display.bounds,
+            connector: Some(display.name.clone()),
+        }
     }
 
     #[test]
@@ -395,23 +415,34 @@ mod tests {
 
     #[test]
     fn a_region_is_cut_out_of_the_display_that_has_it() {
-        let pictures = [("DP-1", 200, 120), ("eDP-1", 90, 60)].map(|(name, width, height)| {
-            ((name.to_owned(), (width, height)), numbered(width, height))
-        });
-        let displays = line_up(pictures.into_iter());
-        let region = |x, y| DesktopRegion {
-            x,
-            y,
-            width: 20,
-            height: 10,
-        };
-        let (display, crop) = find(&displays, region(230, 40)).unwrap();
+        let displays = displays([("DP-1", 200, 120), ("eDP-1", 90, 60)]);
+        let (display, crop) = find(&displays, &chosen(&displays[1], 30, 40)).unwrap();
         let picture = cut(&displays[display].picture, crop);
 
         assert_eq!(display, 1);
         assert_eq!(picture.dimensions(), (20, 10));
         assert_eq!(picture.get_pixel(0, 0).0[..2], [30, 40]);
-        assert!(find(&displays, region(190, 40)).is_err(), "it is on both");
+    }
+
+    /// The recording asks the compositor once more, after somebody has chosen the region.
+    #[test]
+    fn a_region_is_never_cut_out_of_another_display() {
+        let before = displays([("DP-1", 100, 60), ("DP-2", 100, 60)]);
+        let region = chosen(&before[1], 20, 10);
+
+        for (changed, after) in [
+            // The place of the region is on the first display now.
+            ("wider", displays([("DP-1", 160, 60), ("DP-2", 100, 60)])),
+            ("swapped", displays([("DP-2", 100, 60), ("DP-1", 100, 60)])),
+            ("larger", displays([("DP-1", 100, 60), ("DP-2", 200, 120)])),
+            ("replaced", displays([("DP-1", 100, 60), ("DP-3", 100, 60)])),
+        ] {
+            let error = find(&after, &region).unwrap_err();
+
+            assert_eq!(error.to_string(), DISPLAYS_CHANGED, "{changed}");
+        }
+
+        assert_eq!(find(&before, &region).unwrap().0, 1);
     }
 
     #[test]

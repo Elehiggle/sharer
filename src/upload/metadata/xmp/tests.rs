@@ -64,6 +64,38 @@ fn a_clean_packet_can_be_read_again_and_stays_as_it_is() {
 }
 
 #[test]
+fn a_picture_that_has_a_gain_map_is_not_one() {
+    let version = format!(r#"xmlns:hdrgm="{ADOBE_HDR}" hdrgm:Version="1.0""#);
+    let directory = format!(r#"<C:Directory xmlns:C="{CONTAINER}"/>"#);
+    let headroom =
+        format!(r#"<h:HDRGainMapHeadroom xmlns:h="{APPLE_HDR}">2</h:HDRGainMapHeadroom>"#);
+    let strength = r#"hdrgm:GainMapMax="2""#;
+
+    for (attributes, inside, expected) in [
+        (version.clone(), "", Some(Role::Picture)),
+        (version.clone(), &directory, Some(Role::Picture)),
+        (
+            format!("{version} {strength}"),
+            &directory,
+            Some(Role::Picture),
+        ),
+        (format!("{version} {strength}"), "", Some(Role::GainMap)),
+        (
+            version,
+            "<hdrgm:GainMapMax>2</hdrgm:GainMapMax>",
+            Some(Role::GainMap),
+        ),
+        (String::new(), &headroom, Some(Role::GainMap)),
+        (String::new(), &directory, None),
+        (String::new(), "", None),
+    ] {
+        let packet = packet(&attributes, inside);
+
+        assert_eq!(role(packet.as_bytes()).unwrap(), expected, "{packet}");
+    }
+}
+
+#[test]
 fn a_length_that_nobody_could_correct_is_told() {
     let attributes = format!(
         r#"xmlns:Container="{CONTAINER}" xmlns:Item="{ITEM}" xmlns:hdrgm="{ADOBE_HDR}" hdrgm:Version="1.0""#

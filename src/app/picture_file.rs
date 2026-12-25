@@ -12,7 +12,7 @@ use std::{
     io::{BufRead, BufReader, Cursor, Read, Seek},
     path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context as _, Result, ensure};
@@ -310,6 +310,27 @@ pub(crate) const fn recognizable((width, height): (u32, u32)) -> (u32, u32) {
         (width, width.saturating_mul(CUT_TO))
     } else {
         (width, height)
+    }
+}
+
+/// Tells a file from what another program has made of it meanwhile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Stamp {
+    /// Nothing if something else than a file has its name, such as a link.
+    pub file_bytes: Option<u64>,
+    /// Not every drive knows it.
+    modified: Option<SystemTime>,
+}
+
+impl Stamp {
+    /// Nothing if there is no file, or if its drive is away. Links are not followed.
+    pub(super) fn of(path: &Path) -> Option<Self> {
+        let metadata = path.symlink_metadata().ok()?;
+
+        Some(Self {
+            file_bytes: metadata.is_file().then_some(metadata.len()),
+            modified: metadata.modified().ok(),
+        })
     }
 }
 

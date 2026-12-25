@@ -2,7 +2,7 @@
 
 use std::{
     fmt,
-    io::{Cursor, ErrorKind, Read, Seek, SeekFrom, Write as _},
+    io::{Cursor, ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -33,10 +33,12 @@ mod secrets;
 mod stays;
 mod transfer;
 
-use metadata::{MetadataFormat, read_header, sniff, strip_in_place, strip_to_file};
+use metadata::{MetadataFormat, read_header, sniff, strip_in_place, strip_to_file, tells_nothing};
 use problem::Details;
-use transfer::{Rejected, Transfer, UploadCancelled, interrupted};
+use secrets::{deletions_in, is_same_link, repeated, without_all};
+use transfer::{Rejected, Transfer, Unanswered, UploadCancelled, interrupted};
 
+pub use metadata::RECORDING_COVER_ID;
 pub use problem::{Explanation, is_key_refused, is_upload_timeout};
 pub use providers::UploaderKind;
 pub use retention::{LitterboxRetention, Retention};
@@ -79,10 +81,16 @@ pub struct UploadTarget {
 
 impl UploadTarget {
     /// Whether both lead to the same host. Another key or another lifetime changes nothing there.
+    ///
+    /// The settings store an address as it was typed, and `ShareR --init` as the parser spells it.
     #[must_use]
     pub fn is_same_host(&self, other: &Self) -> bool {
-        self.kind == other.kind
-            && (self.kind != UploaderKind::Custom || self.custom_url == other.custom_url)
+        let [own, others] = [self, other].map(|target| {
+            canonical_uploader_endpoint(&target.custom_url)
+                .unwrap_or_else(|_| target.custom_url.clone())
+        });
+
+        self.kind == other.kind && (self.kind != UploaderKind::Custom || own == others)
     }
 
     /// Change the custom endpoint, dropping a header authorized for another endpoint.
@@ -192,17 +200,36 @@ enum PayloadBody {
 
 /// A reader that a second attempt can read again, once the first one is over.
 #[derive(Clone)]
-struct SharedReader(Arc<Mutex<dyn ReadSeek>>);
+struct SharedReader(Arc<Mutex<Source<dyn ReadSeek>>>);
+
+struct Source<R>
+where
+    R: ?Sized,
+{
+    /// Where a recording is until a folder of captures has it. Another start finds it there.
+    recording: Option<Place>,
+    reader: R,
+}
+
+/// A folder, and the name of a file in it.
+struct Place(Dir, PathBuf);
 
 impl SharedReader {
     fn new<R>(reader: R) -> Self
     where
         R: ReadSeek + 'static,
     {
-        Self(Arc::new(Mutex::new(reader)))
+        Self::with_recording(reader, None)
     }
 
-    fn lock(&self) -> MutexGuard<'_, dyn ReadSeek + 'static> {
+    fn with_recording<R>(reader: R, recording: Option<Place>) -> Self
+    where
+        R: ReadSeek + 'static,
+    {
+        Self(Arc::new(Mutex::new(Source { recording, reader })))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Source<dyn ReadSeek + 'static>> {
         // A read that has panicked leaves nothing but a position behind.
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -210,13 +237,13 @@ impl SharedReader {
 
 impl Read for SharedReader {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        self.lock().read(buffer)
+        self.lock().reader.read(buffer)
     }
 }
 
 impl Seek for SharedReader {
     fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
-        self.lock().seek(position)
+        self.lock().reader.seek(position)
     }
 }
 
@@ -245,16 +272,25 @@ impl fmt::Debug for PayloadBody {
     }
 }
 
-/// Open a file for reading. `path` leads to it without a link.
-fn open(path: &Path) -> Result<File> {
+/// The folder of a file, and the name that it has there.
+///
+/// Nothing that is opened by this name lies outside of the folder.
+fn locate(path: &Path) -> Result<Place> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let name = path.file_name().context("it has no name")?;
-    let file = Dir::open_ambient_dir(parent, ambient_authority())?.open(name)?;
+    let folder = Dir::open_ambient_dir(parent, ambient_authority())?;
 
-    Ok(file)
+    Ok(Place(folder, name.into()))
+}
+
+/// Open a file for reading. `path` leads to it without a link.
+fn open(path: &Path) -> Result<File> {
+    let Place(folder, name) = locate(path)?;
+
+    Ok(folder.open(name)?)
 }
 
 impl UploadPayload {
@@ -282,6 +318,36 @@ impl UploadPayload {
             filename,
             mime,
         }
+    }
+
+    /// Take up a finished recording that no folder has yet.
+    ///
+    /// Its file at `path` stays there until the payload is saved or discarded, also if `ShareR`
+    /// ends before that.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file cannot be read.
+    pub fn from_recording(path: &Path, filename: String) -> Result<Self> {
+        let place = locate(path)?;
+        let Self { body, mime, .. } = Self::from_path(path)?;
+        let PayloadBody::File { file, length } = body else {
+            unreachable!("from_path always creates a file-backed payload");
+        };
+
+        Ok(Self {
+            body: PayloadBody::Reader {
+                reader: SharedReader::with_recording(file, Some(place)),
+                length,
+            },
+            filename,
+            mime,
+        })
+    }
+
+    /// Give the content up. Nobody needs the file of a recording any more.
+    pub fn discard(self) {
+        self.discard_recording();
     }
 
     /// Return the number of bytes in the payload body.
@@ -360,11 +426,6 @@ impl UploadPayload {
     ///
     /// Returns an error when the path cannot be read.
     pub fn from_path(path: &Path) -> Result<Self> {
-        let filename = path
-            .file_name()
-            .context("selected upload path has no filename")?
-            .to_string_lossy()
-            .into_owned();
         // This comes before opening it: a pipe would keep everybody waiting, and Windows
         // opens no folder.
         let found = path.metadata().map_err(|error| {
@@ -386,21 +447,44 @@ impl UploadPayload {
         );
         // A link can lead into another folder. Some drives of Windows tell no real path.
         let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let file = open(&target).with_context(|| format!("Could not open {}", path.display()))?;
-        let length = file
-            .metadata()
-            .with_context(|| format!("Could not look at {}", path.display()))?
-            .len();
-        let mime = mime_guess::from_path(path)
-            .first_or_octet_stream()
-            .essence_str()
-            .to_owned();
 
-        Ok(Self {
-            body: PayloadBody::File { file, length },
-            filename,
-            mime,
-        })
+        Self::from_opened(path, open(&target))
+    }
+
+    /// The same for a file that `ShareR` has saved itself.
+    ///
+    /// Another program can have put a link in its place.
+    /// One that leads out of the folder is refused, because nobody has chosen what is there.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file cannot be read, or is such a link.
+    pub fn from_capture(path: &Path) -> Result<Self> {
+        let Place(folder, name) =
+            locate(path).with_context(|| format!("Could not look at {}", path.display()))?;
+        let found = folder.metadata(&name).map_err(|error| {
+            let is_link = || {
+                folder
+                    .symlink_metadata(&name)
+                    .is_ok_and(|found| found.is_symlink())
+            };
+
+            if error.kind() == ErrorKind::NotFound {
+                anyhow::anyhow!("There is no file at {}", path.display())
+            } else if is_link() {
+                anyhow::anyhow!("{} is a link that leads out of its folder", path.display())
+            } else {
+                anyhow::Error::new(error).context(format!("Could not look at {}", path.display()))
+            }
+        })?;
+
+        anyhow::ensure!(
+            found.is_file(),
+            "{} is a device and not a file",
+            path.display()
+        );
+
+        Self::from_opened(path, folder.open(name).map_err(Into::into))
     }
 
     /// Load a generated capture from a temporary file into memory.
@@ -435,17 +519,17 @@ impl UploadPayload {
     /// # Errors
     ///
     /// Photos and videos of other formats lead to [`MetadataStays`].
+    /// A video that holds nothing but its pictures does not, like a recording of `ShareR`.
     /// So do images that are damaged, or that could look different without their metadata.
     /// Any other error is about reading the file. The payload is the same as before in both cases.
     pub fn remove_exif(&mut self) -> Result<()> {
-        let length = self.len();
-        let header = match &mut self.body {
-            PayloadBody::Bytes(bytes) => read_header(&mut Cursor::new(bytes.as_slice()), length),
-            PayloadBody::File { file, .. } => read_header(file, length),
-            PayloadBody::Reader { reader, .. } => read_header(reader, length),
-        }?;
+        let header = self.inspect(read_header)?;
         let Some(format) = sniff(&header) else {
             if let Some(name) = stays::format(&header) {
+                if name == "MP4" && self.inspect(tells_nothing)? {
+                    return Ok(());
+                }
+
                 return Err(MetadataStays::Format(name).into());
             }
 
@@ -483,6 +567,7 @@ impl UploadPayload {
     /// Save an in-memory generated capture without replacing an existing file.
     ///
     /// A numeric suffix is added when the requested filename already exists.
+    /// Nothing has that name before it is complete, because `ShareR` can end at any time.
     ///
     /// # Errors
     ///
@@ -492,7 +577,7 @@ impl UploadPayload {
             bail!("only generated in-memory captures can be stored locally");
         }
 
-        let filename = Path::new(&self.filename);
+        let filename = PathBuf::from(&self.filename);
 
         anyhow::ensure!(
             filename.file_name() == Some(filename.as_os_str()),
@@ -503,54 +588,56 @@ impl UploadPayload {
             .with_context(|| format!("failed to create {}", directory.display()))?;
         let output = Dir::open_ambient_dir(directory, ambient_authority())
             .with_context(|| format!("failed to open {}", directory.display()))?;
+        let mut part = format!(".{}.part", self.filename);
 
-        for index in 0..10_000 {
-            let candidate = available_filename(filename, index);
-            let mut options = OpenOptions::new();
+        if let PayloadBody::Reader { reader, .. } = &self.body {
+            let mut source = reader.lock();
 
-            options.write(true).create_new(true);
+            if let Some(Place(folder, recording)) = &source.recording {
+                let moved = publish(&output, &filename, |name| {
+                    folder.rename(recording, &output, name)
+                });
 
-            #[cfg(unix)]
-            options.mode(0o600);
+                // On another drive it has to be copied.
+                if let Ok(name) = moved {
+                    source.recording = None;
 
-            let mut file = match output.open_with(&candidate, &options) {
-                Ok(file) => file,
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error).context("failed to create local capture"),
-            };
-
-            let write_result = match &mut self.body {
-                PayloadBody::Bytes(bytes) => file
-                    .write_all(bytes)
-                    .context("failed to write local capture"),
-
-                PayloadBody::Reader { reader, .. } => {
-                    let copied = reader
-                        .rewind()
-                        .and_then(|()| std::io::copy(reader, &mut file))
-                        .context("failed to stream local capture");
-                    let rewound = reader.rewind().context("failed to rewind local capture");
-
-                    copied.and(rewound)
+                    return Ok(directory.join(name));
                 }
 
-                PayloadBody::File { .. } => Err(anyhow::anyhow!(
-                    "only generated in-memory captures can be stored locally"
-                )),
-            };
-
-            drop(file);
-
-            if let Err(error) = write_result {
-                let _ = output.remove_file(&candidate);
-
-                return Err(error);
+                // The last session may have ended while it was copied, and left a part behind.
+                // Its own name tells that from a part which another program is just writing.
+                part = format!(".{}.part", recording.display());
+                let _ = output.remove_file(&part);
             }
-
-            return Ok(directory.join(candidate));
         }
 
-        bail!("too many local captures share the same filename")
+        let (part, file) = create_new(&output, Path::new(&part))?;
+        let saved = self.write_to(file).and_then(|()| {
+            publish(&output, &filename, |name| {
+                output.rename(&part, &output, name)
+            })
+        });
+
+        match saved {
+            Ok(name) => {
+                self.discard_recording();
+
+                Ok(directory.join(name))
+            }
+
+            Err(error) => {
+                let _ = output.remove_file(&part);
+
+                Err(error)
+            }
+        }
+    }
+
+    /// Whether this is a recording that another start of `ShareR` finds in its file.
+    #[must_use]
+    pub fn outlives_program(&self) -> bool {
+        matches!(&self.body, PayloadBody::Reader { reader, .. } if reader.lock().recording.is_some())
     }
 
     #[cfg(test)]
@@ -558,6 +645,76 @@ impl UploadPayload {
         match &self.body {
             PayloadBody::Bytes(bytes) => Some(bytes),
             PayloadBody::File { .. } | PayloadBody::Reader { .. } => None,
+        }
+    }
+
+    /// Write everything into a new file, and close it.
+    fn write_to<W>(&mut self, mut file: W) -> Result<()>
+    where
+        W: Write,
+    {
+        match &mut self.body {
+            PayloadBody::Bytes(bytes) => file
+                .write_all(bytes)
+                .context("failed to write local capture"),
+
+            PayloadBody::Reader { reader, .. } => {
+                let copied = reader
+                    .rewind()
+                    .and_then(|()| std::io::copy(reader, &mut file))
+                    .context("failed to stream local capture");
+                let rewound = reader.rewind().context("failed to rewind local capture");
+
+                copied.and(rewound)
+            }
+
+            PayloadBody::File { .. } => Err(anyhow::anyhow!(
+                "only generated in-memory captures can be stored locally"
+            )),
+        }
+    }
+
+    /// Remove the file of a recording, unless a folder of captures has got it.
+    fn discard_recording(&self) {
+        if let PayloadBody::Reader { reader, .. } = &self.body
+            && let Some(Place(folder, name)) = reader.lock().recording.take()
+        {
+            let _ = folder.remove_file(name);
+        }
+    }
+
+    /// A payload with the name of `path`, whose file is open already.
+    fn from_opened(path: &Path, file: Result<File>) -> Result<Self> {
+        let filename = path
+            .file_name()
+            .context("selected upload path has no filename")?
+            .to_string_lossy()
+            .into_owned();
+        let file = file.with_context(|| format!("Could not open {}", path.display()))?;
+        let length = file
+            .metadata()
+            .with_context(|| format!("Could not look at {}", path.display()))?
+            .len();
+        let mime = mime_guess::from_path(path)
+            .first_or_octet_stream()
+            .essence_str()
+            .to_owned();
+
+        Ok(Self {
+            body: PayloadBody::File { file, length },
+            filename,
+            mime,
+        })
+    }
+
+    /// Look into the content, wherever it is.
+    fn inspect<T>(&mut self, look: fn(&mut dyn ReadSeek, u64) -> Result<T>) -> Result<T> {
+        let length = self.len();
+
+        match &mut self.body {
+            PayloadBody::Bytes(bytes) => look(&mut Cursor::new(bytes.as_slice()), length),
+            PayloadBody::File { file, .. } => look(file, length),
+            PayloadBody::Reader { reader, .. } => look(reader, length),
         }
     }
 
@@ -687,6 +844,50 @@ where
 
         Ok(read)
     }
+}
+
+/// Create an empty file under the first name that is free.
+fn create_new(folder: &Dir, filename: &Path) -> Result<(PathBuf, File)> {
+    let mut options = OpenOptions::new();
+
+    options.write(true).create_new(true);
+
+    #[cfg(unix)]
+    options.mode(0o600);
+
+    for index in 0..10_000 {
+        let candidate = available_filename(filename, index);
+
+        match folder.open_with(&candidate, &options) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error).context("failed to create local capture"),
+        }
+    }
+
+    bail!("too many local captures share the same filename")
+}
+
+/// Let `rename` give a complete file the first name that is free.
+///
+/// Some drives cannot rename a file without replacing another one.
+/// An empty file takes the name first, so that this is the only one to be replaced.
+fn publish(
+    folder: &Dir,
+    filename: &Path,
+    rename: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<PathBuf> {
+    let (name, placeholder) = create_new(folder, filename)?;
+
+    drop(placeholder);
+
+    if let Err(error) = rename(&name) {
+        let _ = folder.remove_file(&name);
+
+        return Err(error).context("failed to name the local capture");
+    }
+
+    Ok(name)
 }
 
 fn available_filename(filename: &Path, index: u32) -> PathBuf {
@@ -824,16 +1025,26 @@ impl UploadClient {
                 size_bytes,
             },
         )
-        .map_err(|error| transfer.explained(self.without_echo(error)))
+        .map_err(|error| transfer.explained(self.without_echo(error, &body)))
     }
 
     /// Hide what the host has sent back in an answer that could not be read.
-    fn without_echo(&self, error: anyhow::Error) -> anyhow::Error {
-        if error.is::<Rejected>() {
-            error
-        } else {
-            Details(self.target.without_secrets(&format!("{error:#}"))).into()
+    fn without_echo(&self, error: anyhow::Error, body: &[u8]) -> anyhow::Error {
+        // These are our own words.
+        if error.is::<Rejected>() || error.is::<Unanswered>() {
+            return error;
         }
+
+        let told = if let Some(deletions) = deletions_in(&String::from_utf8_lossy(body)) {
+            let told = self.target.without_secrets(&format!("{error:#}"));
+
+            without_all(&told, &deletions)
+        } else {
+            // Only the causes of an error quote the answer.
+            error.to_string()
+        };
+
+        Details(told).into()
     }
 
     /// Read the links that the host has answered with.
@@ -844,6 +1055,13 @@ impl UploadClient {
 
         if !receipt.delete_url.is_empty() {
             receipt.delete_url = response_link(&receipt.delete_url, "deletion URL")?;
+            // Everybody who gets this link could delete the file.
+            anyhow::ensure!(
+                !is_same_link(&receipt.link, &receipt.delete_url),
+                Unanswered::OnlyDeletionLink
+            );
+            // This text of the host is shown in the history.
+            receipt.expires_at = without_all(&receipt.expires_at, &repeated(&receipt.delete_url));
         }
 
         if receipt.expires_at.is_empty() {

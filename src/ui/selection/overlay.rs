@@ -15,9 +15,12 @@ use gpui_kit::{
 
 use self::arrangement::Arrangement;
 use super::{Selection, Table, desk::Desk, hint};
-use crate::ui::{
-    theme::{self, TypeRoles as _},
-    widgets::crosshair::{DIRECTIONS, LEAP},
+use crate::{
+    app::native::held_key,
+    ui::{
+        theme::{self, TypeRoles as _},
+        widgets::crosshair::{DIRECTIONS, LEAP},
+    },
 };
 
 /// Key context of the overlays.
@@ -79,7 +82,7 @@ pub(crate) struct RegionOverlay {
     arrangement: Arrangement,
     hint: hint::Spot,
     foot: Pixels,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl RegionOverlay {
@@ -96,6 +99,13 @@ impl RegionOverlay {
                 overlay.arrange(window, cx);
             }),
             cx.observe_window_bounds(window, Self::fit),
+            cx.observe_window_activation(window, |overlay, window, cx| {
+                if window.is_window_active() {
+                    let held = held_key(window);
+
+                    overlay.desk.update(cx, |desk, _| desk.begin_keys(held));
+                }
+            }),
         ];
 
         window.focus(&focus, cx);

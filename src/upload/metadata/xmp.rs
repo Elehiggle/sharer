@@ -50,21 +50,20 @@ pub(super) enum Rest {
     Part(String, Lengths),
 }
 
+/// Which of the two images of an HDR photo something belongs to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Role {
+    /// It only says that there is a gain map, and where.
+    Picture,
+    GainMap,
+}
+
 /// Take a packet apart.
 ///
 /// Nothing is written down again that is not known and of the expected form.
 /// An unknown word about the gain map is an error, because the picture could need it.
 pub(super) fn rest(packet: &[u8]) -> Result<Rest> {
-    let text = std::str::from_utf8(packet).context("its XMP is not UTF-8")?;
-
-    // The parser goes into every level by calling itself, which ends the process at some depth.
-    anyhow::ensure!(!is_too_deep(text), "its XMP has too many levels");
-
-    let options = ParsingOptions {
-        nodes_limit: 4096,
-        ..ParsingOptions::default()
-    };
-    let document = Document::parse_with_options(text, options).context("its XMP cannot be read")?;
+    let (text, document) = parsed(packet)?;
 
     if !is_about_gain_map(document.root()) {
         return Ok(Rest::Nothing);
@@ -94,6 +93,50 @@ pub(super) fn rest(packet: &[u8]) -> Result<Rest> {
     );
 
     Ok(Rest::Part(clean, lengths))
+}
+
+/// Which image of an HDR photo has such a packet. Most packets are of any other photo.
+///
+/// That of a gain map describes it. That of the picture before it lists the images in the file.
+pub(super) fn role(packet: &[u8]) -> Result<Option<Role>> {
+    let (_, document) = parsed(packet)?;
+    let has = |is_meant: fn(Option<&str>, &str) -> bool| {
+        document.descendants().any(|node| {
+            is_meant(node.tag_name().namespace(), node.tag_name().name())
+                || node
+                    .attributes()
+                    .any(|attribute| is_meant(attribute.namespace(), attribute.name()))
+        })
+    };
+
+    let is_gain_map = !has(|namespace, _| namespace == Some(CONTAINER))
+        && has(|namespace, name| {
+            is_hdr(namespace) && (namespace, name) != (Some(ADOBE_HDR), "Version")
+        });
+
+    Ok(if is_gain_map {
+        Some(Role::GainMap)
+    } else if is_about_gain_map(document.root()) {
+        Some(Role::Picture)
+    } else {
+        None
+    })
+}
+
+/// The text of a packet, and what is in it.
+fn parsed(packet: &[u8]) -> Result<(&str, Document<'_>)> {
+    let text = std::str::from_utf8(packet).context("its XMP is not UTF-8")?;
+
+    // The parser goes into every level by calling itself, which ends the process at some depth.
+    anyhow::ensure!(!is_too_deep(text), "its XMP has too many levels");
+
+    let options = ParsingOptions {
+        nodes_limit: 4096,
+        ..ParsingOptions::default()
+    };
+    let document = Document::parse_with_options(text, options).context("its XMP cannot be read")?;
+
+    Ok((text, document))
 }
 
 /// Whether the elements of a packet lie deeper in each other than [`DEEPEST`].
@@ -158,8 +201,6 @@ fn with_namespaces(xml: &str) -> String {
 
 /// Whether viewers need something in here to show the picture as it was taken.
 fn is_about_gain_map(node: Node<'_, '_>) -> bool {
-    let is_hdr = |namespace| matches!(namespace, Some(ADOBE_HDR | APPLE_HDR | APPLE_PIXEL));
-
     node.descendants().any(|node| {
         is_hdr(node.tag_name().namespace())
             || node.attribute((ITEM, "Semantic")) == Some("GainMap")
@@ -167,6 +208,11 @@ fn is_about_gain_map(node: Node<'_, '_>) -> bool {
                 .attributes()
                 .any(|attribute| is_hdr(attribute.namespace()))
     })
+}
+
+/// Whether the words with this namespace are about gain maps.
+fn is_hdr(namespace: Option<&str>) -> bool {
+    matches!(namespace, Some(ADOBE_HDR | APPLE_HDR | APPLE_PIXEL))
 }
 
 /// A clean packet while it is written.

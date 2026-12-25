@@ -77,6 +77,9 @@ enum Pointer {
     Hidden,
 }
 
+/// Why nothing is recorded if the displays are others than the ones that were frozen.
+const DISPLAYS_CHANGED: &str = "the displays changed after the region was selected";
+
 /// The user answered a question of the desktop with no. Nothing went wrong.
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 #[error("the capture was canceled")]
@@ -311,6 +314,20 @@ impl CapturedScreen {
         })
     }
 
+    /// Convert a normalized selection into what a recording has to find again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the selected rectangle is empty.
+    pub fn chosen_region(&self, region: NormalizedRegion) -> Result<ChosenRegion> {
+        Ok(ChosenRegion {
+            region: self.desktop_region(region)?,
+            display: self.desktop_bounds,
+            #[cfg(target_os = "linux")]
+            connector: self.connector.clone(),
+        })
+    }
+
     fn snapped_window(&self, selected: NormalizedRegion) -> Option<&WindowRegion> {
         const TOLERANCE: f32 = 0.000_1;
 
@@ -332,6 +349,31 @@ pub struct DesktopRegion {
     y: i32,
     width: u32,
     height: u32,
+}
+
+/// A region to record, and the display on which somebody has chosen it.
+///
+/// The recorder asks for the displays once more. By then another one can lie at the same place.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChosenRegion {
+    region: DesktopRegion,
+    display: DesktopBounds,
+    /// The connector of the display, if a Wayland compositor named it.
+    #[cfg(target_os = "linux")]
+    connector: Option<String>,
+}
+
+impl ChosenRegion {
+    /// Return the region in virtual-desktop coordinates.
+    #[must_use]
+    pub const fn region(&self) -> DesktopRegion {
+        self.region
+    }
+
+    /// Whether a display lies where the one of the region did, and is as large.
+    fn is_on(&self, display: DesktopBounds) -> bool {
+        display == self.display
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -386,9 +428,9 @@ impl RegionCapturer {
     ///
     /// # Errors
     ///
-    /// Returns an error when the region is too large, or does not fit on an available monitor.
+    /// Returns an error when the region is too large, or when its display has changed.
     pub fn new(
-        region: DesktopRegion,
+        chosen: &ChosenRegion,
         capture_resolution: CaptureResolution,
         shows_pointer: bool,
         now: fn() -> Instant,
@@ -397,6 +439,7 @@ impl RegionCapturer {
         #[cfg(not(windows))]
         let _ = now;
 
+        let region = chosen.region;
         let pointer = if shows_pointer {
             Pointer::Shown
         } else {
@@ -407,10 +450,7 @@ impl RegionCapturer {
 
         #[cfg(target_os = "linux")]
         if let Some(desktop) = x11::Desktop::connect() {
-            anyhow::ensure!(
-                desktop.has_on_one_display(region)?,
-                "recording region crosses a display boundary"
-            );
+            anyhow::ensure!(desktop.still_has(chosen)?, DISPLAYS_CHANGED);
 
             return Ok(Self {
                 source: RegionSource::X11 {
@@ -426,28 +466,21 @@ impl RegionCapturer {
         #[cfg(target_os = "linux")]
         if let Some(session) = wayland::Session::connect() {
             return Ok(Self {
-                source: RegionSource::Wayland(Box::new(session.record(region, pointer)?)),
+                source: RegionSource::Wayland(Box::new(session.record(chosen, pointer)?)),
                 width: region.width,
                 height: region.height,
             });
         }
 
-        let monitor = xcap::Monitor::from_point(region.x, region.y)
-            .context("failed to find the recording display")?;
-        let monitor_x = monitor.x().context("failed to read display position")?;
-        let monitor_y = monitor.y().context("failed to read display position")?;
-        let x = u32::try_from(region.x.saturating_sub(monitor_x))
-            .context("recording starts outside its display")?;
-        let y = u32::try_from(region.y.saturating_sub(monitor_y))
-            .context("recording starts outside its display")?;
-        let monitor_width = monitor.width().context("failed to read display width")?;
-        let monitor_height = monitor.height().context("failed to read display height")?;
+        let monitor = xcap::Monitor::from_point(region.x, region.y).context(DISPLAYS_CHANGED)?;
+        let bounds = monitor_bounds(&monitor)?;
 
-        anyhow::ensure!(
-            x.saturating_add(region.width) <= monitor_width
-                && y.saturating_add(region.height) <= monitor_height,
-            "recording region crosses a display boundary"
-        );
+        anyhow::ensure!(chosen.is_on(bounds), DISPLAYS_CHANGED);
+
+        let x = u32::try_from(region.x.saturating_sub(bounds.x))
+            .context("recording starts outside its display")?;
+        let y = u32::try_from(region.y.saturating_sub(bounds.y))
+            .context("recording starts outside its display")?;
 
         #[cfg(windows)]
         let source = {

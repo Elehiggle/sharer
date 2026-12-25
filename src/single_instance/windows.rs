@@ -8,11 +8,13 @@ use std::{
     io::Write as _,
     os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle},
     path::{Path, PathBuf},
+    pin::pin,
+    sync::Arc,
+    task::{self, Wake, Waker},
     thread::{self, JoinHandle},
 };
 
 use anyhow::{Context as _, Result};
-use async_channel::Sender;
 use windows::{
     Win32::{
         Foundation::{HANDLE, WAIT_OBJECT_0},
@@ -24,12 +26,12 @@ use windows::{
     core::{HSTRING, PCWSTR},
 };
 
-use super::Request;
+use super::{Request, Requests};
 
 /// Holds the name of the running instance.
 const NAME_FILE: &str = "instance.name";
 
-/// Hears requests until it is dropped.
+/// Hears requests until it is dropped, or until nobody reads them any more.
 #[derive(Debug)]
 pub(super) struct Listener {
     path: PathBuf,
@@ -39,7 +41,7 @@ pub(super) struct Listener {
 
 impl Listener {
     /// Only the owner of the lock may call this.
-    pub(super) fn start(profile: &Path, requests: Sender<Request>) -> Result<Self> {
+    pub(super) fn start(profile: &Path, mut requests: Requests) -> Result<Self> {
         let name = random_name()?;
         let stop = event(None)?;
         let mut events = Request::ALL
@@ -49,9 +51,10 @@ impl Listener {
 
         events.push(stop.try_clone()?);
 
+        let when_closed = Waker::from(Arc::new(Stop(stop.try_clone()?)));
         let thread = thread::Builder::new()
             .name("sharer-instance".to_owned())
-            .spawn(move || listen(&events, &requests))
+            .spawn(move || listen(&events, &when_closed, &mut requests))
             .context("failed to start the single-instance listener")?;
         let listener = Self {
             path: profile.join(NAME_FILE),
@@ -80,6 +83,18 @@ impl Drop for Listener {
     }
 }
 
+/// Ends the listener as soon as the queue is closed.
+///
+/// Whoever signals an event gets no answer and takes that for a promise.
+/// So the events have to go before a request comes that nobody carries out.
+struct Stop(OwnedHandle);
+
+impl Wake for Stop {
+    fn wake(self: Arc<Self>) {
+        let _ = signal(&self.0);
+    }
+}
+
 /// Ask the instance that owns the profile. Without an error it will do it.
 #[expect(
     unsafe_code,
@@ -102,8 +117,19 @@ pub(super) fn ask(profile: &Path, request: Request) -> Result<()> {
     unsafe_code,
     reason = "Windows waits for events only through a function of its own"
 )]
-fn listen(events: &[OwnedHandle], requests: &Sender<Request>) {
+fn listen(events: &[OwnedHandle], when_closed: &Waker, requests: &mut Requests) {
     let handles = events.iter().map(borrowed).collect::<Vec<_>>();
+    let queue = requests.queue.clone();
+    let mut closed = pin!(queue.closed());
+
+    // One look is enough. From now on, closing the queue signals the last event.
+    if closed
+        .as_mut()
+        .poll(&mut task::Context::from_waker(when_closed))
+        .is_ready()
+    {
+        return;
+    }
 
     loop {
         // SAFETY: The events stay open for as long as this function runs.
@@ -117,8 +143,10 @@ fn listen(events: &[OwnedHandle], requests: &Sender<Request>) {
             break;
         };
 
-        // With a full queue, the same was asked for often enough.
-        let _ = requests.try_send(request);
+        // Without the events, the next start gets an error instead of a promise.
+        if !requests.pass_on(request) {
+            break;
+        }
     }
 }
 
@@ -163,4 +191,32 @@ fn random_name() -> Result<String> {
 fn event_name(instance: &str, request: Request) -> HSTRING {
     // Every session of a user has events of its own, as it has a desktop of its own.
     format!(r"Local\ShareR-{instance}-{}", request.code()).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn nothing_is_confirmed_once_the_app_has_stopped_reading() {
+        let profile = tempfile::tempdir().unwrap();
+        let (queue, requests) = async_channel::unbounded();
+        let listener = Listener::start(profile.path(), Requests::new(queue)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+
+        ask(profile.path(), Request::Show).unwrap();
+        requests.close();
+
+        // It ends on its own. No other request has to find out first.
+        while !listener.thread.as_ref().unwrap().is_finished() {
+            assert!(Instant::now() < deadline, "the listener still waits");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        for request in Request::ALL {
+            assert!(ask(profile.path(), request).is_err(), "{request:?}");
+        }
+    }
 }

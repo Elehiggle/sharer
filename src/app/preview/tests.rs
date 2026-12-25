@@ -40,6 +40,7 @@ impl Harness {
             current_generation: Arc::new(Mutex::new(0)),
             generation: 0,
             path: PathBuf::new(),
+            decoded: None,
             pending: None,
         };
         fixture.desktop.window_shown();
@@ -58,7 +59,11 @@ impl Harness {
 
     fn answer(&self, request: PreviewRequest, preview: Preview) {
         self.replies
-            .send(PreviewReply { request, preview })
+            .send(PreviewReply {
+                request,
+                preview,
+                stamp: None,
+            })
             .unwrap();
     }
 
@@ -352,6 +357,7 @@ fn a_picture_given_up_while_it_was_decoded_is_never_left_behind() {
             current_generation,
             generation: 0,
             path: PathBuf::new(),
+            decoded: None,
             pending: None,
         };
         let mut preview = Preview::Empty;

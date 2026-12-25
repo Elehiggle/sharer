@@ -7,10 +7,12 @@ use sharer::{
     upload::UploaderKind,
 };
 
-use super::{A_WHILE, SAVE, bar, click, configured, draft, explanation, is_dirty, on, one};
+use super::{
+    A_WHILE, SAVE, bar, click, click_label, configured, draft, explanation, is_dirty, on, one,
+};
 use crate::{
-    app::state::SettingsSection,
-    ui::tests::harness::{TestApp, words},
+    app::{desktop::Desktop, state::SettingsSection},
+    ui::tests::harness::{SELECT_ALL, TestApp, words},
 };
 
 #[gpui_kit::test]
@@ -82,6 +84,57 @@ fn another_address_visibly_empties_the_header(cx: &mut TestAppContext) {
     app.retype("https://other.example/upload");
     assert_eq!(app.value("header-name"), "Authorization");
     assert_eq!(header(&mut app), (String::new(), String::new()));
+}
+
+/// A name with a password, or a key in the query.
+#[gpui_kit::test]
+fn an_address_with_a_key_in_it_is_hidden_like_one(cx: &mut TestAppContext) {
+    const ADDRESS: &str = "https://name:fake-password@files.example/upload?key=fake-key";
+
+    let mut app = configured(cx, SettingsSection::Upload, |config| {
+        config.uploader_kind = UploaderKind::Custom;
+        ADDRESS.clone_into(&mut config.uploader_url);
+    });
+
+    app.simulate_screen_reader();
+    click(&mut app, "server-address");
+    assert!(!says_key(&mut app));
+
+    // Whoever wants to change it can look at it.
+    click_label(&mut app, "Show Server address");
+    assert!(!says_key(&mut app), "a password is never read out");
+    click_label(&mut app, "Hide Server address");
+
+    // An ordinary address can be read as soon as the focus has left it and its button.
+    click(&mut app, "server-address");
+    app.retype("https://files.example/upload");
+    app.press("tab");
+    assert_eq!(app.focused_name().as_deref(), Some("Show Server address"));
+    app.press("tab");
+    assert!(app.is_focused("server-example"));
+    assert_eq!(app.value("server-address"), "https://files.example/upload");
+    assert!(!app.tells_screen_reader("Show Server address"));
+
+    click(&mut app, "server-address");
+    app.retype(ADDRESS);
+    app.press("tab");
+    assert!(!says_key(&mut app));
+    app.press(SAVE);
+    assert_eq!(app.config(|config| config.uploader_url.clone()), ADDRESS);
+
+    // It comes back with the saved settings as well.
+    click(&mut app, "server-address");
+    app.retype("https://files.example/upload");
+    app.press("tab");
+    app.press("tab");
+    app.change(Desktop::discard_settings);
+    assert!(!says_key(&mut app));
+}
+
+/// Whether anything in the window can be read that only the user may know.
+fn says_key(app: &mut TestApp<'_>) -> bool {
+    app.with(|window, _| words(window).iter().any(|word| word.contains("fake-")))
+        || app.tells_screen_reader("fake-")
 }
 
 /// The name and the value of the header in the draft.
@@ -163,7 +216,7 @@ fn half_a_header_is_not_saved(cx: &mut TestAppContext) {
 
     // Nobody wants a header any more, and the usual name comes back without being a change.
     click(&mut app, "header-name");
-    app.press("ctrl-a");
+    app.press(SELECT_ALL);
     app.press("backspace");
     assert_eq!(app.value("header-name"), "", "somebody is typing");
     assert!(!is_dirty(&mut app));

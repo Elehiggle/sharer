@@ -96,6 +96,36 @@ fn a_capture_that_does_not_reach_its_host_is_kept_on_this_computer() {
     assert!(latest.receipt.is_rescued);
 }
 
+/// Until then it lies in the profile, so that the next start would find it.
+#[test]
+fn a_recording_that_is_only_uploaded_stays_on_this_computer_until_the_host_has_it() {
+    for (status, body, names) in [
+        ("200 OK", LINK, &[][..]),
+        ("500 Internal Server Error", "sorry", &["recording.webp"]),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("a1b2c3.recording.webp");
+        let refuge = directory.path().join("captures");
+        let (endpoint, server) = fake_upload_server(status, body);
+        let mut job = capture(None, Some(&endpoint));
+
+        std::fs::write(&path, CAPTURE).unwrap();
+        job.source = JobSource::Prepared {
+            payload: UploadPayload::from_recording(&path, "recording.webp".to_owned()).unwrap(),
+            warning: None,
+            save_directory: None,
+        };
+        let result = work(job, std::slice::from_ref(&refuge)).unwrap();
+
+        server.join().unwrap();
+        assert!(!path.exists());
+        assert_eq!(
+            result.local_copy.as_deref().and_then(Path::file_name),
+            names.first().map(std::ffi::OsStr::new)
+        );
+    }
+}
+
 #[test]
 fn a_canceled_upload_keeps_the_capture_as_well() {
     let directory = tempfile::tempdir().unwrap();

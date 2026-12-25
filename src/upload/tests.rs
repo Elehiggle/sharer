@@ -6,6 +6,11 @@ use std::{
 
 use super::*;
 
+/// How long a stalled server says nothing before it hangs up.
+///
+/// A busy test machine can stop a thread for some tenths of it.
+const STALL: Duration = Duration::from_secs(1);
+
 /// Sends to a server of the test, without a proxy.
 fn client_for(endpoint: &str, header: Option<(&str, &str)>) -> UploadClient {
     let mut target = UploadTarget {
@@ -35,13 +40,12 @@ fn stalled_server(
         accepted_tx.send(()).unwrap();
 
         if send_partial_response {
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nx")
-                .unwrap();
-            stream.flush().unwrap();
+            // The client may have given up already.
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nx");
         }
 
-        thread::sleep(Duration::from_millis(500));
+        thread::sleep(STALL);
     });
 
     (format!("http://{address}/upload"), accepted_rx, server)
@@ -55,7 +59,7 @@ fn non_reading_server() -> (String, mpsc::Receiver<()>, thread::JoinHandle<()>) 
         let (_stream, _) = listener.accept().unwrap();
 
         accepted_tx.send(()).unwrap();
-        thread::sleep(Duration::from_millis(500));
+        thread::sleep(STALL);
     });
 
     (format!("http://{address}/upload"), accepted_rx, server)
@@ -276,6 +280,31 @@ fn endpoint_changes_drop_old_headers_and_explicit_headers_authorize_the_new_targ
 }
 
 #[test]
+fn another_spelling_of_an_address_is_the_same_host() {
+    let target = |address: &str| UploadTarget {
+        kind: UploaderKind::Custom,
+        custom_url: address.to_owned(),
+        ..UploadTarget::default()
+    };
+    let typed = target("https://Uploads.example");
+
+    assert!(typed.is_same_host(&target("https://uploads.example/")));
+
+    for other in [
+        "https://uploads.example/other",
+        "https://uploads.example/?account=other",
+        "http://uploads.example/",
+        "https://other.example/",
+        "",
+    ] {
+        assert!(!typed.is_same_host(&target(other)), "{other}");
+    }
+
+    // Nothing can be sent to either of them, but they are not the same.
+    assert!(!target("").is_same_host(&target("uploads")));
+}
+
+#[test]
 fn basic_auth_endpoints_upload_without_forwarding_credentials_on_redirects() {
     for status in [200, 302] {
         let destination = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -465,6 +494,41 @@ fn a_link_to_a_file_in_another_folder_can_be_uploaded() {
     assert_eq!(payload.len(), 5);
 }
 
+/// Somebody has chosen the capture, and not what another program has linked in its place.
+#[cfg(unix)]
+#[test]
+fn a_capture_is_only_read_in_its_own_folder() {
+    let folders = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let [captures, elsewhere] = [0, 1].map(|index| folders[index].path());
+    let secret = elsewhere.join("secret.png");
+    let link = captures.join("linked.png");
+    let length = |path: &Path| UploadPayload::from_capture(path).map(|payload| payload.len());
+
+    std::fs::write(captures.join("shot.png"), "shot").unwrap();
+    std::fs::write(&secret, "secret").unwrap();
+    std::os::unix::fs::symlink(&secret, &link).unwrap();
+    assert_eq!(
+        length(&link).unwrap_err().to_string(),
+        format!("{} is a link that leads out of its folder", link.display())
+    );
+    assert_eq!(
+        length(&captures.join("gone.png")).unwrap_err().to_string(),
+        format!(
+            "There is no file at {}",
+            captures.join("gone.png").display()
+        )
+    );
+
+    // Captures can be on another drive, to which only a link leads.
+    let folder = elsewhere.join("captures");
+
+    std::os::unix::fs::symlink(captures, &folder).unwrap();
+    assert_eq!(length(&folder.join("shot.png")).unwrap(), 4);
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("shot.png", &link).unwrap();
+    assert_eq!(length(&link).unwrap(), 4, "it is a capture as well");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_pipe_keeps_nobody_waiting() {
@@ -472,9 +536,12 @@ fn a_pipe_keeps_nobody_waiting() {
     let pipe = directory.path().join("pipe");
 
     rustix::fs::mkfifoat(rustix::fs::CWD, &pipe, rustix::fs::Mode::RUSR).unwrap();
-    let error = UploadPayload::from_path(&pipe).unwrap_err();
 
-    assert!(error.to_string().ends_with("is a device and not a file"));
+    for open in [UploadPayload::from_path, UploadPayload::from_capture] {
+        let error = open(&pipe).unwrap_err();
+
+        assert!(error.to_string().ends_with("is a device and not a file"));
+    }
 }
 
 #[test]
@@ -511,7 +578,10 @@ fn stalled_upload_can_be_cancelled() {
         !is_upload_unanswered(error.as_ref()),
         "a part of a file is no file"
     );
-    assert!(cancellation_started.elapsed() < Duration::from_millis(400));
+    assert!(
+        cancellation_started.elapsed() < STALL,
+        "nobody waits for the host to hang up"
+    );
     server.join().unwrap();
 }
 
@@ -559,7 +629,8 @@ fn a_cancelled_upload_waits_for_the_links_of_a_file_that_the_host_has() {
 
 #[test]
 fn an_abandoned_upload_ends_at_once_and_says_what_is_uncertain() {
-    let (endpoint, server) = slow_server(1, Duration::from_millis(900), "https://files.example/a");
+    let pause = Duration::from_millis(900);
+    let (endpoint, server) = slow_server(1, pause, "https://files.example/a");
     let cancellation = Arc::new(UploadCancellation::new());
     let upload = sent_upload(&endpoint, &cancellation);
     let started = std::time::Instant::now();
@@ -568,7 +639,7 @@ fn an_abandoned_upload_ends_at_once_and_says_what_is_uncertain() {
     cancellation.abandon();
     let error = upload.join().unwrap().unwrap_err();
 
-    assert!(started.elapsed() < Duration::from_millis(400));
+    assert!(started.elapsed() < pause, "nobody waits for the answer");
     assert!(is_upload_cancelled(error.as_ref()));
     assert!(is_upload_unanswered(error.as_ref()));
     server.join().unwrap();
@@ -656,7 +727,8 @@ fn failures_are_told_in_plain_words_and_without_the_address() {
     let slow = format!("{:#}", client.upload(small_payload(), 60).unwrap_err());
 
     server.join().unwrap();
-    let unreachable = impatient_client(&format!("{endpoint}?key=private"), Duration::from_secs(1));
+    // Windows tries a closed port again for two seconds, longer than this client connects.
+    let unreachable = impatient_client(&format!("{endpoint}?key=private"), Duration::from_secs(10));
     let gone = format!("{:#}", unreachable.upload(small_payload(), 60).unwrap_err());
 
     assert_eq!(
@@ -670,6 +742,35 @@ fn failures_are_told_in_plain_words_and_without_the_address() {
             .iter()
             .all(|reason| !reason.contains("private") && !reason.contains("127.0.0.1"))
     );
+}
+
+/// Nothing was sent to such a host, so it is not one that has the file and says nothing.
+#[test]
+fn a_host_that_takes_too_long_to_connect_could_not_be_reached() {
+    // It takes the connection, and never lets it go on to the host.
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let route = UploadRoute::Socks5(format!("socks5h://{}", proxy.local_addr().unwrap()));
+    let target = UploadTarget {
+        kind: UploaderKind::Custom,
+        custom_url: "http://files.example/upload?key=private".to_owned(),
+        ..UploadTarget::default()
+    };
+    let client = UploadClient::for_target_with_timeouts(
+        &target,
+        &route,
+        UploadTimeouts {
+            connect: Duration::from_millis(100),
+            silence: Duration::from_secs(10),
+        },
+    )
+    .unwrap();
+    let error = client.upload(small_payload(), 60).unwrap_err();
+    let told = format!("{error:#}");
+
+    assert!(told.starts_with("the host could not be reached"), "{told}");
+    assert!(!told.contains("private"), "{told}");
+    assert!(!is_upload_timeout(error.as_ref()));
+    assert!(!is_upload_unanswered(error.as_ref()));
 }
 
 /// A host of the user's own can answer with everything that it was sent.
@@ -838,6 +939,143 @@ fn generated_copies_never_replace_an_existing_capture() {
     assert_eq!(std::fs::read(second).unwrap(), [1, 2, 3]);
 }
 
+fn names_in(folder: &Path) -> Vec<String> {
+    let mut names = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|file| file.unwrap().file_name().into_string().unwrap())
+        .collect::<Vec<_>>();
+
+    names.sort();
+    names
+}
+
+/// `ShareR` can end while a capture is written, for example because the computer is shut down.
+#[test]
+fn a_capture_has_its_name_only_once_it_is_complete() {
+    /// Looks into the folder before every read, and breaks off after the last part.
+    struct Interrupted {
+        folder: PathBuf,
+        parts: Vec<u8>,
+        seen: mpsc::Sender<Vec<String>>,
+    }
+
+    impl Read for Interrupted {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.seen.send(names_in(&self.folder)).unwrap();
+            buffer[0] = self
+                .parts
+                .pop()
+                .ok_or_else(|| std::io::Error::from(ErrorKind::StorageFull))?;
+
+            Ok(1)
+        }
+    }
+
+    impl Seek for Interrupted {
+        fn seek(&mut self, _: SeekFrom) -> std::io::Result<u64> {
+            Ok(0)
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let (seen, looks) = mpsc::channel();
+    let mut payload = UploadPayload::from_reader(
+        Interrupted {
+            folder: directory.path().to_owned(),
+            parts: vec![1, 2],
+            seen,
+        },
+        3,
+        "sample.webp".to_owned(),
+        "image/webp".to_owned(),
+    );
+
+    assert!(payload.save_generated_copy(directory.path()).is_err());
+    assert_eq!(
+        looks.try_iter().collect::<Vec<_>>(),
+        [const { [".sample.webp.part"] }; 3]
+    );
+    assert_eq!(names_in(directory.path()), [""; 0]);
+}
+
+/// A finished recording in the profile, and a folder for captures.
+fn recording() -> (tempfile::TempDir, PathBuf, PathBuf, UploadPayload) {
+    let profile = tempfile::tempdir().unwrap();
+    let path = profile.path().join("a1b2c3.recording.webp");
+    let captures = profile.path().join("captures");
+
+    std::fs::create_dir(&captures).unwrap();
+    std::fs::write(&path, [4, 5, 6]).unwrap();
+    let payload = UploadPayload::from_recording(&path, "recording.webp".to_owned()).unwrap();
+
+    (profile, path, captures, payload)
+}
+
+#[test]
+fn a_recording_is_moved_and_can_still_be_read() {
+    let (_profile, path, captures, mut payload) = recording();
+
+    std::fs::write(captures.join("recording.webp"), "another one").unwrap();
+    let saved = payload.save_generated_copy(&captures).unwrap();
+
+    assert_eq!(saved, captures.join("recording-1.webp"));
+    assert_eq!(std::fs::read(saved).unwrap(), [4, 5, 6]);
+    assert!(!path.exists());
+
+    let copy = payload.save_generated_copy(&captures).unwrap();
+
+    assert_eq!(std::fs::read(copy).unwrap(), [4, 5, 6]);
+    assert_eq!(
+        names_in(&captures),
+        ["recording-1.webp", "recording-2.webp", "recording.webp"]
+    );
+}
+
+/// The last session has ended while this recording was copied to another drive.
+///
+/// Meanwhile another computer copies one with the same name into the same folder.
+#[test]
+fn what_an_interrupted_copy_has_left_is_replaced_and_nothing_else() {
+    let (_profile, path, captures, mut payload) = recording();
+    let others = [".d4e5f6.recording.webp.part", ".recording.webp.part"];
+
+    // Like a recording on another drive, this one cannot be moved.
+    std::fs::rename(&path, path.with_file_name("elsewhere")).unwrap();
+
+    for name in others.iter().chain(&[".a1b2c3.recording.webp.part"]) {
+        std::fs::write(captures.join(name), "half of it").unwrap();
+    }
+
+    let saved = payload.save_generated_copy(&captures).unwrap();
+
+    assert_eq!(std::fs::read(saved).unwrap(), [4, 5, 6]);
+    assert_eq!(
+        names_in(&captures),
+        [others[0], others[1], "recording.webp"]
+    );
+
+    for name in others {
+        assert_eq!(std::fs::read(captures.join(name)).unwrap(), b"half of it");
+    }
+}
+
+#[test]
+fn a_recording_stays_in_the_profile_until_a_folder_has_it() {
+    let (profile, path, captures, mut payload) = recording();
+    let not_a_folder = profile.path().join("a file");
+
+    std::fs::write(&not_a_folder, "").unwrap();
+    assert!(payload.save_generated_copy(&not_a_folder).is_err());
+    assert!(path.exists());
+
+    let mut second = payload.share().unwrap();
+
+    drop(payload);
+    assert!(path.exists());
+    second.save_generated_copy(&captures).unwrap();
+    assert!(!path.exists());
+}
+
 /// The folder can be open to everybody, and a screen can show anything.
 #[cfg(unix)]
 #[test]
@@ -915,4 +1153,95 @@ fn a_receipt_without_an_end_says_what_the_host_promises() {
 
         assert_eq!(receipt.expires_at, words);
     }
+}
+
+#[test]
+fn a_deletion_link_is_no_public_link() {
+    let client = client_for("https://files.example/upload", None);
+    let receipt = |link: &str, delete_link: &str| {
+        let body = format!(
+            r#"{{"data":{{"originalName":"a.png","size":3,"link":"{link}","deleteLink":"{delete_link}","expiresAt":"Until {delete_link} is opened"}}}}"#
+        );
+
+        client.receipt(
+            body.as_bytes(),
+            providers::ResponseMetadata {
+                filename: "a.png".to_owned(),
+                size_bytes: 3,
+            },
+        )
+    };
+    let deletion = "https://files.example:443/d/fake-token";
+    let transfer = Transfer::default();
+
+    transfer.sent();
+    let error = receipt("https://files.example/d/fake-token", deletion).unwrap_err();
+    let error = transfer.explained(client.without_echo(error, b""));
+
+    assert!(is_upload_unanswered(error.as_ref()));
+    assert_eq!(
+        Explanation::of(error.as_ref()),
+        Explanation {
+            words: "the host has the file, but its only link would also delete it".to_owned(),
+            details: None,
+        }
+    );
+
+    let receipt = receipt("https://files.example/a.png", deletion).unwrap();
+
+    assert_eq!(receipt.link, "https://files.example/a.png");
+    assert_eq!(receipt.delete_url, "https://files.example/d/fake-token");
+    assert!(!receipt.expires_at.contains("fake-token"));
+}
+
+/// A parser quotes the part of an answer that it does not expect.
+#[test]
+fn an_answer_that_cannot_be_read_does_not_tell_its_deletion_link() {
+    let body = br#"{"deleteLink":"https://files.example/d/fake-token","data":"https:\/\/files.example\/d\/fake-token"}"#;
+    let client = client_for("https://files.example/upload", None);
+    let error = client
+        .receipt(
+            body,
+            providers::ResponseMetadata {
+                filename: "a.png".to_owned(),
+                size_bytes: 3,
+            },
+        )
+        .unwrap_err();
+
+    assert!(format!("{error:#}").contains("fake-token"));
+    let told = client.without_echo(error, body).to_string();
+
+    assert!(told.contains(r#""(hidden)""#), "{told}");
+    assert!(!told.contains("fake-token"), "{told}");
+}
+
+/// The address of an ordinary page answers as well, and it can have hundreds of links.
+#[test]
+fn a_page_with_too_many_links_is_told_in_our_own_words() {
+    let links = (0..100)
+        .map(|index| format!("<a href='https://files.example/{index}'>Remove</a>"))
+        .collect::<Vec<_>>()
+        .concat();
+    let client = client_for("https://files.example/upload", None);
+    let told = |body: &str| {
+        let error = client
+            .receipt(
+                body.as_bytes(),
+                providers::ResponseMetadata {
+                    filename: "a.png".to_owned(),
+                    size_bytes: 3,
+                },
+            )
+            .unwrap_err();
+
+        client.without_echo(error, body.as_bytes()).to_string()
+    };
+
+    assert_eq!(told(&links), "uploader returned invalid JSON");
+    // This is where a parser quotes the answer.
+    assert_eq!(
+        told(&serde_json::json!({ "data": links }).to_string()),
+        "uploader returned invalid JSON"
+    );
 }

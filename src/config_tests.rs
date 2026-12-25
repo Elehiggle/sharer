@@ -579,6 +579,93 @@ fn a_host_that_is_changed_here_is_the_one_that_is_stored() {
     }
 }
 
+/// Whoever wants every capture uploaded has read the name of a host.
+#[test]
+fn uploads_of_every_capture_are_stored_together_with_their_host() {
+    use crate::storage::PlatformStorage;
+
+    let config = |kind, uploads| {
+        let mut config = AppConfig {
+            uploader_kind: kind,
+            uploader_url: "https://mine.example/a".to_owned(),
+            uploader_credentials: ProviderCredentials {
+                imgur: "fake-imgur-id".to_owned(),
+                ..ProviderCredentials::default()
+            },
+            ..AppConfig::default()
+        };
+
+        config.behavior.auto_upload_captures = uploads;
+        config
+    };
+    let with_key = |key: &str, config: AppConfig| AppConfig {
+        upload_header_name: "Authorization".to_owned(),
+        upload_header_value: key.to_owned(),
+        upload_header_endpoint: Some(config.uploader_url.clone()),
+        ..config
+    };
+    let (mine, other) = (UploaderKind::Custom, UploaderKind::Imgur);
+
+    for (known, stored, next, expected) in [
+        // Turned on here, for the host of this process.
+        (
+            config(mine, false),
+            config(other, false),
+            config(mine, true),
+            config(mine, true),
+        ),
+        // The same, but this host has got a newer key meanwhile.
+        (
+            with_key("fake-old-key", config(mine, false)),
+            with_key("fake-new-key", config(mine, false)),
+            with_key("fake-old-key", config(mine, true)),
+            with_key("fake-new-key", config(mine, true)),
+        ),
+        // Another host was chosen after that.
+        (
+            with_key("fake-old-key", config(mine, false)),
+            with_key("fake-new-key", config(other, false)),
+            with_key("fake-old-key", config(mine, true)),
+            with_key("fake-new-key", config(mine, true)),
+        ),
+        // Turned off here, and another host is still welcome.
+        (
+            config(mine, true),
+            config(other, true),
+            config(mine, false),
+            config(other, false),
+        ),
+        // Another host was chosen here, where uploads were off all the time.
+        (
+            config(mine, false),
+            config(mine, true),
+            config(other, false),
+            config(other, false),
+        ),
+        // The same, but another process has chosen that host as well.
+        (
+            config(mine, false),
+            config(other, true),
+            config(other, false),
+            config(other, false),
+        ),
+        // It has also stored a newer key of it.
+        (
+            with_key("fake-old-key", config(other, false)),
+            with_key("fake-new-key", config(mine, false)),
+            with_key("fake-old-key", config(mine, false)),
+            with_key("fake-new-key", config(mine, false)),
+        ),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = PlatformStorage::open_in(directory.path()).unwrap();
+
+        stored.save(&storage).unwrap();
+        next.save_changes(&known, &storage).unwrap();
+        assert_eq!(AppConfig::load(&storage).unwrap(), expected);
+    }
+}
+
 #[test]
 fn undecodable_settings_are_kept_and_replaced_by_the_defaults() {
     use crate::storage::{PlatformStorage, Storage as _};

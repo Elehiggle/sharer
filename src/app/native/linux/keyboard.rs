@@ -19,6 +19,7 @@ use x11rb::{
     },
     rust_connection::RustConnection,
 };
+use xkeysym::key;
 
 use super::x11_window_id;
 use crate::app::shortcut_recorder::{
@@ -74,6 +75,27 @@ impl KeyboardWatch {
     }
 }
 
+/// The key of a region selection that was down before this window got the keyboard.
+///
+/// It may belong to another program. The server repeats it like a new press all the same.
+pub(in crate::app) fn held_key(window: &Window) -> Option<&'static str> {
+    x11_window_id(window)?;
+
+    let keyboard = Keyboard::connect().ok()?;
+    let layout = keyboard.layout().ok()?;
+
+    keyboard
+        .pressed()
+        .ok()?
+        .find_map(|key| match layout.symbol(key)? {
+            key::Return | key::KP_Enter => Some("enter"),
+            key::Escape => Some("escape"),
+            key::space => Some("space"),
+            key::c => Some("c"),
+            _ => None,
+        })
+}
+
 /// A connection that only receives the keys of one window.
 struct Keyboard {
     connection: RustConnection,
@@ -81,9 +103,16 @@ struct Keyboard {
 }
 
 impl Keyboard {
-    fn listen(window: u32) -> Result<Self> {
+    fn connect() -> Result<Self> {
         let (connection, screen) = x11rb::connect(None)?;
         let root = connection.setup().roots[screen].root;
+
+        Ok(Self { connection, root })
+    }
+
+    fn listen(window: u32) -> Result<Self> {
+        let keyboard = Self::connect()?;
+        let connection = &keyboard.connection;
         let repeats = xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT;
         let unchanged = xkb::BoolCtrl::default();
 
@@ -107,19 +136,24 @@ impl Keyboard {
             )?
             .check()?;
 
-        Ok(Self { connection, root })
+        Ok(keyboard)
+    }
+
+    /// The numbers of all keys that are down at this moment.
+    fn pressed(&self) -> Result<impl Iterator<Item = u8>> {
+        let pressed = self.connection.query_keymap()?.reply()?.keys;
+
+        Ok((0..=u8::MAX).filter(move |key| pressed[usize::from(key / 8)] & (1 << (key % 8)) != 0))
     }
 
     /// The keys that were already down before anybody listened.
     fn held(&self) -> Result<Vec<KeyEvent>> {
         let layout = self.layout()?;
         let modifiers = self.modifiers()?;
-        let pressed = self.connection.query_keymap()?.reply()?.keys;
         let mut events = vec![KeyEvent::Modifiers(modifiers)];
 
         events.extend(
-            (0..=u8::MAX)
-                .filter(|key| pressed[usize::from(key / 8)] & (1 << (key % 8)) != 0)
+            self.pressed()?
                 .filter(|key| layout.key(*key) != LayoutKey::Modifier)
                 .map(|key| KeyEvent::Down {
                     key: key.into(),

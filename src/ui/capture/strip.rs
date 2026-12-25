@@ -137,7 +137,7 @@ fn quitting(desktop: &Desktop) -> Option<Line> {
     })
 }
 
-/// Captures that are only in memory. Everything that can save them is one click away.
+/// Captures that no folder has taken. Everything that can save them is one click away.
 fn held(desktop: &Desktop) -> Option<Line> {
     let state = &desktop.state;
 

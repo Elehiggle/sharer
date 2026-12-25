@@ -82,9 +82,43 @@ pub(super) struct Places<'a> {
     pub is_recorded: bool,
     /// Lets the buttons that copy something say so.
     pub answers: &'a Entity<Answers>,
-    /// Stays on the action of the public place, whatever that is right now.
-    pub action: &'a FocusHandle,
+    pub focus: &'a PublicFocus,
     pub desktop: &'a Desktop,
+}
+
+/// Where the focus is in the public place, whatever can be done there right now.
+///
+/// Its buttons take each other's place, but none of them leaves the focus to one that uploads.
+/// Whoever wants to open a link that has just ended would make the capture public again.
+#[derive(Debug)]
+pub(super) struct PublicFocus {
+    /// Stays on the button that cancels an upload, and then opens the link.
+    pub action: FocusHandle,
+    /// Belongs to one capture. It must not stay here when the page shows another one.
+    pub upload: FocusHandle,
+    /// Says what the place is now. Its button is the next stop of Tab.
+    pub heading: FocusHandle,
+}
+
+impl PublicFocus {
+    pub(super) fn new(cx: &App) -> Self {
+        Self {
+            action: cx.focus_handle(),
+            upload: cx.focus_handle(),
+            heading: cx.focus_handle(),
+        }
+    }
+
+    /// Where the focus goes on, if an element of this place held it.
+    pub(super) fn after(&self, window: &Window) -> Option<&FocusHandle> {
+        let had_it = [&self.action, &self.upload, &self.heading]
+            .iter()
+            .any(|handle| handle.is_focused(window));
+
+        [&self.action, &self.heading]
+            .into_iter()
+            .find(|handle| had_it && handle.is_rendered(window))
+    }
 }
 
 /// Where the light on the way is while the host prepares its answer.
@@ -108,6 +142,13 @@ pub(super) struct PublicPart {
     /// Quiet commands below the action.
     more: Vec<AnyElement>,
     hint: Option<SharedString>,
+}
+
+impl PublicPart {
+    /// Only the action, where there is no room for the explanation.
+    pub(super) fn into_action(self) -> Option<Button> {
+        self.action
+    }
 }
 
 impl Places<'_> {
@@ -220,14 +261,10 @@ impl Places<'_> {
             heading: words::on_this_computer(),
             heading_color: t.ink,
             route: Some(route),
+            focus: None,
         }
         .build("result-here", content, cx)
         .mt(px(18.))
-    }
-
-    /// Only the action of the public place, where there is no room for the explanation.
-    pub(super) fn public_action(&self, part: PublicPart) -> Option<Button> {
-        part.action.map(|action| action.track_focus(self.action))
     }
 
     /// The place behind the link. `part` says how far the capture got there.
@@ -236,10 +273,7 @@ impl Places<'_> {
         let content = v_flex()
             .items_stretch()
             .child(part.lines.min_h(rems(LINES)).t_small().text_color(t.ink_2))
-            .children(
-                part.action
-                    .map(|action| action.track_focus(self.action).mt(px(8.)).w_full()),
-            )
+            .children(part.action.map(|action| action.mt(px(8.)).w_full()))
             .children(part.hint.map(|hint| {
                 div()
                     .id("result-hint")
@@ -263,6 +297,7 @@ impl Places<'_> {
             heading: part.heading,
             heading_color: part.color,
             route: None,
+            focus: Some(&self.focus.heading),
         }
         .build("result-public", content, cx)
         .when(!self.subject.has_file(), |block| block.mt(px(18.)))
@@ -283,10 +318,10 @@ impl Places<'_> {
 
     /// The public part while the capture is on its way.
     pub(super) fn under_way(&self, cx: &App) -> Option<PublicPart> {
-        let size = self.desktop.state.latest.receipt.size_bytes;
+        let size = self.desktop.state.latest.size_bytes();
 
         self.upload()
-            .map(|upload| sending(upload, size, self.desktop, cx))
+            .map(|upload| sending(upload, size, self.focus, self.desktop, cx))
     }
 
     /// The public part while nothing is under way.
@@ -414,6 +449,7 @@ impl Places<'_> {
             lines: v_flex().items_stretch().child(address).child(text(second)),
             action: Some(
                 plate("open-link", Verb::OpenLink.label(), cx)
+                    .track_focus(&self.focus.action)
                     .icon(icon(Verb::OpenLink.icon()))
                     .tooltip(self.subject.hint(Verb::OpenLink))
                     .on_click(move |_, _, cx| {
@@ -439,7 +475,7 @@ impl Places<'_> {
         let explanation = if !has_host {
             "Choose a host to get a link.".into()
         } else if self.state == LinkState::Unanswered {
-            "The host got the whole file, but ShareR never got a link to it.".into()
+            "The host got the whole file, but ShareR has no public link to it.".into()
         } else if has_ended {
             promise.renewal()
         } else {
@@ -463,6 +499,7 @@ impl Places<'_> {
             };
 
             let upload = plate("upload-result", label, cx)
+                .track_focus(&self.focus.upload)
                 .icon(mark)
                 .on_click(move |_, _, cx| {
                     shell::act(cx, |desktop| Verb::Upload.act(subject.target, desktop));
@@ -470,9 +507,11 @@ impl Places<'_> {
 
             explained(upload, Verb::Upload, subject)
         } else {
-            plate("choose-host", "Choose a host\u{2026}", cx).on_click(|_, _, cx| {
-                shell::act(cx, |desktop| desktop.show_settings(SettingsSection::Upload));
-            })
+            plate("choose-host", "Choose a host\u{2026}", cx)
+                .track_focus(&self.focus.action)
+                .on_click(|_, _, cx| {
+                    shell::act(cx, |desktop| desktop.show_settings(SettingsSection::Upload));
+                })
         };
 
         PublicPart {
@@ -509,11 +548,13 @@ impl Places<'_> {
 /// Where a capture is, with what can be done there.
 ///
 /// A line joins consecutive places. During an upload the color of the next one advances on it.
-struct PlaceBlock {
+struct PlaceBlock<'a> {
     place: Place,
     pub heading: SharedString,
     pub heading_color: Hsla,
     pub route: Option<Route>,
+    /// Lets the heading have the focus when the button below it is another one now.
+    pub focus: Option<&'a FocusHandle>,
 }
 
 /// The way to the next place.
@@ -525,7 +566,7 @@ pub(super) struct Route {
     pub light: Option<f32>,
 }
 
-impl PlaceBlock {
+impl PlaceBlock<'_> {
     /// Put `content` below the heading.
     fn build(self, id: &'static str, content: Div, cx: &App) -> Div {
         let t = cx.tk();
@@ -563,6 +604,12 @@ impl PlaceBlock {
             .t_row()
             .truncate()
             .text_color(self.heading_color)
+            .when_some(self.focus, |heading, focus| {
+                heading
+                    .track_focus(focus)
+                    // A press beside the controls leaves the focus where it is.
+                    .on_any_mouse_down(|_, window, _| window.prevent_default())
+            })
             .child(self.heading);
 
         h_flex()
@@ -665,7 +712,13 @@ pub(super) fn waiting(host: &str, since: Instant, shows_time: bool) -> String {
     }
 }
 
-fn sending(upload: UploadWork, size: u64, desktop: &Desktop, cx: &App) -> PublicPart {
+fn sending(
+    upload: UploadWork,
+    size: u64,
+    focus: &PublicFocus,
+    desktop: &Desktop,
+    cx: &App,
+) -> PublicPart {
     let host = words::host(desktop.config());
     let heading = if upload.cancelling {
         SharedString::from("Canceling upload")
@@ -698,7 +751,7 @@ fn sending(upload: UploadWork, size: u64, desktop: &Desktop, cx: &App) -> Public
             .font_features(tabular())
             .child(amount)
             .children(copies.then(|| text("The link will be copied when it is ready.").truncate())),
-        action: Some(cancel_button(upload, cx)),
+        action: Some(cancel_button(upload, cx).track_focus(&focus.action)),
         more: Vec::new(),
         hint: None,
     }
@@ -796,6 +849,7 @@ pub(super) fn remedy(stage: FailureStage, config: &AppConfig) -> Option<(&'stati
         }
 
         FailureStage::Capture
+        | FailureStage::CaptureCanceled
         | FailureStage::Source
         | FailureStage::Metadata
         | FailureStage::Unseen

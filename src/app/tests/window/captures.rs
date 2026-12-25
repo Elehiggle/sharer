@@ -15,7 +15,7 @@ use super::{
 use crate::{
     app::{
         capture::ScreenCapture,
-        desktop::{DesktopEvent, Effect, TrayIcon},
+        desktop::{DesktopEvent, Effect, Restart, TrayIcon},
         job::{FailureStage, JobSource},
         region::NO_RECORDING,
         result::SAVED,
@@ -457,6 +457,34 @@ fn a_question_of_the_desktop_that_is_answered_with_no_is_no_failure() {
     assert!(!fixture.desktop.state.work.is_busy());
 }
 
+/// The screen and the encoder take a while to open. It can be stopped before that.
+#[test]
+fn a_recording_without_a_single_frame_is_canceled() {
+    let mut fixture = opened(|_| {});
+    let entry = uploaded_capture(&fixture, "latest.png");
+
+    handle(&mut fixture, succeeded(entry));
+    let receipt = fixture.desktop.state.latest.receipt.clone();
+
+    record_region(&mut fixture);
+    perform(&mut fixture);
+    fixture.desktop.toggle_recording();
+    handle(&mut fixture, capture_complete(true));
+    handle(&mut fixture, failed(FailureStage::CaptureCanceled, ""));
+
+    assert!(matches!(
+        perform(&mut fixture).as_slice(),
+        [Effect::RestoreWindow]
+    ));
+    let state = &fixture.desktop.state;
+
+    assert_eq!(state.work, Work::Idle);
+    assert_eq!(*state.status, Status::ready("Recording canceled"));
+    assert_eq!(state.latest.receipt, receipt);
+    assert_eq!(state.latest.ended, None);
+    assert!(state.landing.is_none());
+}
+
 #[test]
 fn captures_from_the_tray_open_no_window_even_if_they_fail() {
     let mut fixture = in_the_tray();
@@ -622,6 +650,187 @@ fn a_command_does_what_the_shortcut_does() {
     record_region(&mut fixture);
     handle(&mut fixture, ask(Task::Recording));
     assert!(matches!(fixture.desktop.state.work, Work::Encoding));
+}
+
+/// Nothing on this computer can draw the overlays.
+fn fail_selection(fixture: &mut Fixture) {
+    let request = requested_region(fixture);
+
+    fixture
+        .desktop
+        .region_failed(&request, &anyhow::anyhow!("no graphics adapter"));
+}
+
+/// What becomes of an action before the window fails.
+type Course = fn(&mut Fixture);
+
+/// Without graphics, `ShareR` starts once more to draw in software.
+#[test]
+fn another_start_repeats_only_an_action_that_has_not_happened() {
+    let cases: [(Task, Course, bool); 11] = [
+        (Task::Region, fail_selection, true),
+        // One more start only wants to see the window, at whatever moment it comes.
+        (
+            Task::Region,
+            |fixture| handle(fixture, DesktopEvent::Asked(Request::Show)),
+            true,
+        ),
+        (
+            Task::Region,
+            |fixture| {
+                fail_selection(fixture);
+                handle(fixture, DesktopEvent::Asked(Request::Show));
+            },
+            true,
+        ),
+        (
+            Task::Region,
+            |fixture| {
+                let request = requested_region(fixture);
+
+                fixture.desktop.region_cancelled(&request);
+            },
+            false,
+        ),
+        (
+            Task::Region,
+            |fixture| {
+                let request = requested_region(fixture);
+
+                choose_region(fixture, &request);
+            },
+            false,
+        ),
+        (
+            Task::Region,
+            |fixture| {
+                let mut request = requested_region(fixture);
+
+                request.purpose = SelectionPurpose::Recording;
+                choose_region(fixture, &request);
+            },
+            false,
+        ),
+        // An older capture gets its folder meanwhile.
+        (
+            Task::Region,
+            |fixture| {
+                fail_selection(fixture);
+                fixture.desktop.hold(picture());
+                fixture.desktop.retry_held();
+                assert_eq!(fixture.desktop.state.work, Work::Saving);
+
+                let entry = saved_capture(fixture, "capture.png");
+
+                handle(fixture, succeeded(entry));
+            },
+            true,
+        ),
+        // It waits for the answer to a question.
+        (
+            Task::Clipboard,
+            |fixture| {
+                handle(fixture, capture_complete(false));
+                handle(fixture, failed(FailureStage::Unseen, ""));
+            },
+            true,
+        ),
+        // The host may have it all the same.
+        (
+            Task::Clipboard,
+            |fixture| handle(fixture, failed(FailureStage::Upload, "No connection")),
+            false,
+        ),
+        (
+            Task::Clipboard,
+            |fixture| {
+                let entry = uploaded_capture(fixture, "clipboard.png");
+
+                handle(fixture, succeeded(entry));
+            },
+            false,
+        ),
+        // Nobody waits for it any more.
+        (
+            Task::Region,
+            |fixture| {
+                fail_selection(fixture);
+                handle(fixture, DesktopEvent::TrayMenu(TrayAction::Show));
+            },
+            false,
+        ),
+    ];
+
+    for (index, (task, happen, is_owed)) in cases.into_iter().enumerate() {
+        for start in [
+            DesktopEvent::Started(task),
+            DesktopEvent::Asked(Request::Start(task)),
+        ] {
+            let mut fixture = in_the_tray();
+
+            handle(&mut fixture, start);
+            assert_eq!(fixture.desktop.pending.owed, Some(task), "{index}");
+            happen(&mut fixture);
+            assert_eq!(
+                fixture.desktop.pending.owed,
+                is_owed.then_some(task),
+                "{index}"
+            );
+        }
+    }
+}
+
+#[test]
+fn another_start_owes_nothing_for_a_recording_that_was_stopped() {
+    let mut fixture = in_the_tray();
+
+    record_region(&mut fixture);
+    handle(
+        &mut fixture,
+        DesktopEvent::Asked(Request::Start(Task::Recording)),
+    );
+    assert!(matches!(fixture.desktop.state.work, Work::Encoding));
+    assert_eq!(fixture.desktop.pending.owed, None);
+}
+
+/// The first window comes in the middle of what another start has asked for.
+#[test]
+fn a_window_that_never_opens_leaves_the_action_to_another_start() {
+    for task in [Task::Region, Task::Screen] {
+        for start in [
+            DesktopEvent::Started(task),
+            DesktopEvent::Asked(Request::Start(task)),
+        ] {
+            let mut fixture = Fixture::new();
+
+            fixture.desktop.pending.restart = Restart::Possible;
+            handle(&mut fixture, start);
+            assert!(fixture.desktop.is_picturing());
+            fixture.effects();
+            fail_window(&mut fixture);
+            assert!(matches!(fixture.effects().as_slice(), [Effect::Abort(_)]));
+            assert_eq!(fixture.desktop.pending.restart, Restart::Decided);
+            assert_eq!(fixture.desktop.pending.owed, Some(task));
+        }
+    }
+}
+
+/// Another start gets its answer before anybody reads its request.
+#[test]
+fn a_request_at_the_last_moment_is_left_to_another_start() {
+    let mut fixture = Fixture::new();
+
+    fixture.desktop.pending.restart = Restart::Possible;
+    fail_window(&mut fixture);
+    assert!(matches!(fixture.effects().as_slice(), [Effect::Abort(_)]));
+
+    for request in [Request::Start(Task::Clipboard), Request::Show] {
+        handle(&mut fixture, DesktopEvent::Asked(request));
+    }
+
+    assert_eq!(fixture.desktop.pending.owed, Some(Task::Clipboard));
+    assert_eq!(fixture.desktop.state.work, Work::Idle);
+    assert!(fixture.jobs.try_recv().is_err());
 }
 
 #[test]
@@ -1147,6 +1356,28 @@ fn a_window_that_fails_does_not_cut_off_an_upload() {
             !has_tray
         );
     }
+}
+
+/// It would cut it off, and nobody would get the link.
+#[test]
+fn another_start_waits_for_the_end_of_an_upload() {
+    let mut fixture = Fixture::new();
+
+    fixture.desktop.pending.restart = Restart::Possible;
+    fixture.upload_clipboard();
+    fixture.effects();
+    fail_window(&mut fixture);
+    assert!(fixture.effects().is_empty());
+
+    let entry = uploaded_capture(&fixture, "capture.png");
+
+    handle(&mut fixture, succeeded(entry));
+    assert!(matches!(
+        fixture.effects().as_slice(),
+        [Effect::CloseSlip, Effect::ShowWindow]
+    ));
+    fail_window(&mut fixture);
+    assert!(matches!(fixture.effects().as_slice(), [Effect::Abort(_)]));
 }
 
 #[test]

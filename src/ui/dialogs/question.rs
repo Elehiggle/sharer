@@ -31,7 +31,7 @@ use crate::{
         excerpt::Excerpt,
         picture_file::Picture,
         shell,
-        state::{ConfirmedAction, Tone, UiState, Work},
+        state::{ConfirmedAction, JobFile, Tone, UiState, Work},
     },
     ui::{
         changes::{self, Change},
@@ -84,6 +84,13 @@ enum Subject {
 }
 
 impl Subject {
+    /// Captures that no folder has taken, with the size of all of them.
+    fn not_saved<'a>(target: &str, captures: impl Iterator<Item = &'a JobFile>) -> Self {
+        let size = captures.map(|file| file.size_bytes).sum();
+
+        Self::File(Capture::new(0, target, "Not saved".into(), size))
+    }
+
     /// The file it is about, if it is one.
     const fn capture(&self) -> Option<&Capture> {
         match self {
@@ -173,19 +180,20 @@ impl Question {
                 Subject::Recording(Capture::new(0, &confirmation.target, facts.into(), 0))
             }
 
-            ConfirmedAction::DiscardCapture | ConfirmedAction::DiscardCaptureAndQuit => {
-                let captures = &desktop.state.held;
-
-                Subject::File(Capture::new(
-                    0,
-                    &confirmation.target,
-                    "Not saved".into(),
-                    captures.iter().map(|file| file.size_bytes).sum(),
-                ))
+            ConfirmedAction::DiscardCapture => {
+                Subject::not_saved(&confirmation.target, desktop.state.held.iter())
             }
 
-            ConfirmedAction::UploadAsItIs { file, capture } => {
-                let host = words::host(desktop.config());
+            ConfirmedAction::DiscardCaptureAndQuit => {
+                Subject::not_saved(&confirmation.target, desktop.state.held_in_memory())
+            }
+
+            ConfirmedAction::UploadAsItIs {
+                file,
+                capture,
+                options,
+            } => {
+                let host = words::host_of(&options.uploader);
 
                 Subject::Outgoing(Capture::new(
                     capture.as_ref().map_or(0, |entry| entry.id),
@@ -195,8 +203,8 @@ impl Question {
                 ))
             }
 
-            ConfirmedAction::UploadText(text) => {
-                let host = words::host(desktop.config());
+            ConfirmedAction::UploadText { text, options } => {
+                let host = words::host_of(&options.uploader);
                 let excerpt = Excerpt::of(text)?;
                 let size = format_size(text.len());
                 let lines = match excerpt.lines() {
@@ -236,12 +244,17 @@ impl Question {
             | ConfirmedAction::DeleteLocalFile(selection) => {
                 let entry = &selection.entry;
                 let place = words::short_folder(&entry.local_path);
-                // What goes away is this file, whatever its record calls it.
+                // What goes away is this file, whatever its record knows about it.
                 let name = Path::new(&entry.local_path)
                     .file_name()
                     .map_or(entry.filename.as_str().into(), OsStr::to_string_lossy);
 
-                Subject::File(Capture::new(entry.id, &name, place, entry.size_bytes))
+                Subject::File(Capture::new(
+                    entry.id,
+                    &name,
+                    place,
+                    selection.row.size_bytes,
+                ))
             }
         };
 

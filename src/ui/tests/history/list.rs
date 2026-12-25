@@ -1,7 +1,7 @@
 //! Rows, the selection, and what the keyboard does with them.
 
 use gpui_kit::{TestAppContext, base::test_support::texts, point, px, test::TestWindowExt as _};
-use sharer::history::HistoryEntry;
+use sharer::{history::HistoryEntry, presentation::by_system};
 
 use super::{
     super::harness::{SEARCH, TestApp},
@@ -15,6 +15,9 @@ use crate::{
     },
     ui::{Legibility, window::show_in_history},
 };
+
+/// Beside the first command of a menu.
+const OPEN: &str = by_system("\u{2318}O", "Ctrl+O");
 
 #[gpui_kit::test]
 fn the_newest_record_is_selected_until_another_one_is_chosen(cx: &mut TestAppContext) {
@@ -162,7 +165,7 @@ fn a_menu_is_about_the_row_below_the_pointer(cx: &mut TestAppContext) {
     app.with(|window, cx| window.right_click(at("history-row", ids[0]), cx));
     app.settle();
     assert!(is_selected(&mut app, ids[0]));
-    assert!(app.painted().iter().any(|text| text == "Ctrl+O"));
+    assert!(app.painted().iter().any(|text| text == OPEN));
 
     app.press("escape");
     app.click(at("history-more", ids[1]));
@@ -186,7 +189,7 @@ fn the_menu_key_opens_the_menu_of_the_selected_record(cx: &mut TestAppContext) {
         let command = app.with(|window, _| {
             texts(window)
                 .iter()
-                .find(|text| text.text() == "Ctrl+O")
+                .find(|text| text.text() == OPEN)
                 .map(|text| text.bounds().origin)
         });
 

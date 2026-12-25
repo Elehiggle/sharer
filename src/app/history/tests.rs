@@ -132,8 +132,11 @@ fn uploaded_entries_without_an_expiry_show_the_host_retention() {
         ..uploaded.clone()
     };
 
-    assert_eq!(row_from_entry(&uploaded, 0).expires, "Set by the host");
-    assert_eq!(row_from_entry(&local, 0).expires, "—");
+    assert_eq!(
+        row_from_entry(&uploaded, None, 0).expires,
+        "Set by the host"
+    );
+    assert_eq!(row_from_entry(&local, None, 0).expires, "—");
 }
 
 /// Older versions have recorded files from the clipboard without a name.
@@ -178,7 +181,7 @@ fn history_presentation_retains_raw_action_values() {
         local_path: "folder/image\n.png".to_owned(),
         size_bytes: 42,
     };
-    let row = row_from_entry(&entry, 1);
+    let row = row_from_entry(&entry, None, 1);
 
     assert_eq!(
         row.token,

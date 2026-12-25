@@ -5,10 +5,12 @@ use std::{
 };
 
 use image::{Rgba, RgbaImage};
-use sharer::history::HistoryEntry;
+use sharer::{history::HistoryEntry, presentation::format_size, upload::UploaderKind};
 
 use super::{Reply, Thumbnailer};
 use crate::app::{
+    artifact::CaptureTarget,
+    desktop::Desktop,
     history::{FILE_NOT_FOUND, RowToken},
     picture_file::{Head, Picture},
     state::{Page, Preview, WindowPresence},
@@ -17,13 +19,15 @@ use crate::app::{
 
 /// Add a record whose file holds a picture of `width`, and return its identity.
 fn add_picture(fixture: &Fixture, name: &str, width: u32) -> i64 {
-    let path = fixture.directory.path().join(name);
-
-    RgbaImage::from_pixel(width, 20, Rgba([200, 100, 50, 255]))
-        .save(&path)
-        .unwrap();
-
+    draw(fixture, name, width);
     add_file(fixture, name)
+}
+
+/// Put a picture of `width` into a file, whatever was there.
+fn draw(fixture: &Fixture, name: &str, width: u32) {
+    RgbaImage::from_pixel(width, 20, Rgba([200, 100, 50, 255]))
+        .save(fixture.directory.path().join(name))
+        .unwrap();
 }
 
 fn add_file(fixture: &Fixture, name: &str) -> i64 {
@@ -41,9 +45,23 @@ fn add_file(fixture: &Fixture, name: &str) -> i64 {
 
 /// Let the workers finish everything that is on their list.
 fn settle(fixture: &mut Fixture) {
+    settle_while(fixture, Desktop::needs_tick);
+}
+
+/// The same while an upload is on its way, which nobody works on here.
+fn settle_files(fixture: &mut Fixture) {
+    settle_while(fixture, |desktop| {
+        desktop.is_glancing()
+            || desktop.history_is_pending()
+            || desktop.preview_is_pending()
+            || desktop.thumbnails_are_pending()
+    });
+}
+
+fn settle_while(fixture: &mut Fixture, is_busy: impl Fn(&Desktop) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
 
-    while fixture.desktop.needs_tick() {
+    while is_busy(&fixture.desktop) {
         assert!(
             Instant::now() < deadline,
             "the pictures were never finished"
@@ -267,6 +285,102 @@ fn a_recent_record_returns_to_the_capture_page_with_its_actions() {
     assert!(latest.receipt.history_saved);
     assert_eq!(latest.ended, None);
     assert!(matches!(latest.preview, Preview::Ready(_)));
+}
+
+/// An upload sends the file as it is now, and nobody may see another picture beside the button.
+#[test]
+fn a_file_that_another_program_has_changed_is_shown_as_it_is_now() {
+    let mut fixture = Fixture::with_config(|config| config.uploader_kind = UploaderKind::Uguu);
+    let entry_id = add_picture(&fixture, "photo.png", 30);
+
+    fixture.desktop.window_shown();
+    settle(&mut fixture);
+    let token = recent_token(&fixture, entry_id);
+
+    fixture.desktop.open_recent(token);
+    settle(&mut fixture);
+
+    // Nothing is different yet, so even an open menu keeps its row.
+    let token = recent_token(&fixture, entry_id);
+
+    fixture.desktop.window_activated();
+    settle(&mut fixture);
+    assert_eq!(recent_token(&fixture, entry_id), token);
+
+    for (width, look) in [
+        (50, Desktop::window_activated as fn(&mut Desktop)),
+        (60, |desktop| desktop.upload(CaptureTarget::Latest)),
+    ] {
+        draw(&fixture, "photo.png", width);
+        look(&mut fixture.desktop);
+        settle_files(&mut fixture);
+        let state = &fixture.desktop.state;
+
+        assert_eq!(natural_width(&fixture, entry_id), Some(width));
+        assert_eq!(
+            state.history.heads.get(&entry_id),
+            Some(&Head::sample(width, 20))
+        );
+        assert_eq!(
+            state
+                .latest
+                .preview
+                .picture()
+                .map(|picture| picture.natural),
+            Some((width, 20)),
+            "the Capture page has the same picture"
+        );
+    }
+
+    // The list was loaded for another reason, and the Capture page still has the old pixels.
+    draw(&fixture, "photo.png", 70);
+    fixture.desktop.refresh_history().unwrap();
+    settle_files(&mut fixture);
+    assert_eq!(natural_width(&fixture, entry_id), Some(70));
+}
+
+/// It stands beside the picture and its dimensions, which come from the same file.
+#[test]
+fn the_size_of_a_file_that_was_changed_is_told_and_not_recorded() {
+    let mut fixture = Fixture::new();
+    let entry_id = add_picture(&fixture, "photo.png", 30);
+    let path = fixture.directory.path().join("photo.png");
+    let recent_size = |fixture: &Fixture| {
+        let recent = &fixture.desktop.state.history.recent;
+
+        recent[0].size.to_string()
+    };
+
+    fixture.desktop.window_shown();
+    settle(&mut fixture);
+    let token = recent_token(&fixture, entry_id);
+
+    fixture.desktop.open_recent(token);
+    settle(&mut fixture);
+
+    for width in [40, 4_000] {
+        draw(&fixture, "photo.png", width);
+        fixture.desktop.window_activated();
+        settle_files(&mut fixture);
+        let size = path.metadata().unwrap().len();
+
+        assert_eq!(recent_size(&fixture), format_size(size));
+        assert_eq!(fixture.desktop.state.latest.size_bytes(), size);
+    }
+
+    // The file is read again, and the old size does not come back meanwhile.
+    fixture.desktop.previewer.forget_source();
+    fixture.desktop.refresh_preview();
+    assert!(fixture.desktop.preview_is_pending());
+    assert!(fixture.desktop.state.latest.size_bytes() > 100);
+    settle_files(&mut fixture);
+
+    // Without the file only its record tells how large it was.
+    std::fs::remove_file(path).unwrap();
+    fixture.desktop.refresh_history().unwrap();
+    settle_files(&mut fixture);
+    assert_eq!(recent_size(&fixture), "1 B");
+    assert_eq!(fixture.desktop.state.latest.size_bytes(), 1);
 }
 
 #[test]

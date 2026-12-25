@@ -434,6 +434,26 @@ fn a_selection_that_was_withdrawn_never_opens(cx: &mut TestAppContext) {
     assert_eq!(stage.state(|state| state.work.clone()), Work::Idle);
 }
 
+/// The selection tool of macOS is a program of its own, which only a signal can end.
+#[gpui_kit::test]
+fn a_tool_without_overlays_hears_that_nobody_waits_for_it(cx: &mut TestAppContext) {
+    let stage = Stage::begin(cx, SelectionPurpose::Screenshot);
+    let (withdrawn, _watch) = stage.cx.update(notice_withdrawal);
+
+    stage.cx.update(|cx| act(cx, |_| {}));
+    assert_eq!(withdrawn.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+    stage
+        .cx
+        .update(|cx| act(cx, |desktop| desktop.withdraw_selection(TrayAction::Region)));
+    assert_eq!(withdrawn.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+
+    // It was withdrawn before the tool has started.
+    let (withdrawn, _watch) = stage.cx.update(notice_withdrawal);
+
+    assert_eq!(withdrawn.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+}
+
 /// What of `ShareR` is on the screen when a capture is asked for.
 #[derive(Clone, Copy, Debug)]
 enum Sight {

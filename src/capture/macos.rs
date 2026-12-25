@@ -26,8 +26,8 @@ use screencapturekit::{
 };
 
 use super::{
-    CaptureColorMode, CapturedScreen, DesktopBounds, DesktopRegion, Pointer, ScreenInUse,
-    WindowRegion, bounded_selector_preview, encode_sdr_png, intersect_bounds,
+    CaptureColorMode, CapturedScreen, ChosenRegion, DISPLAYS_CHANGED, DesktopBounds, Pointer,
+    ScreenInUse, WindowRegion, bounded_selector_preview, encode_sdr_png, intersect_bounds,
     recording_frame_bytes, resize_rgba,
 };
 use crate::config::{CaptureResolution, ResizeQuality};
@@ -121,15 +121,16 @@ impl RegionCapturer {
     ///
     /// # Errors
     ///
-    /// Returns an error when the physical frame exceeds the recording limit or capture fails.
+    /// Returns an error when the display has changed, a frame is too large, or the capture fails.
     pub fn new(
-        region: DesktopRegion,
+        chosen: &ChosenRegion,
         capture_resolution: CaptureResolution,
         shows_pointer: bool,
         now: fn() -> Instant,
     ) -> Result<Self> {
         let _ = now;
-        let prepared = prepare_display_containing(region)?;
+        let region = chosen.region;
+        let prepared = prepare_display_of(chosen)?;
         let (width, height) = match capture_resolution {
             CaptureResolution::Native => (
                 scaled_dimension(
@@ -328,21 +329,10 @@ fn distance_from_origin(display: &SCDisplay) -> f64 {
     frame.origin.x.abs() + frame.origin.y.abs()
 }
 
-fn prepare_display_containing(region: DesktopRegion) -> Result<PreparedDisplay> {
+/// Only the display on which the region was chosen will do.
+fn prepare_display_of(chosen: &ChosenRegion) -> Result<PreparedDisplay> {
     prepare_display(|display| {
-        let Some(bounds) = desktop_bounds(display) else {
-            return f64::INFINITY;
-        };
-        let region_right = i64::from(region.x()) + i64::from(region.width());
-        let region_bottom = i64::from(region.y()) + i64::from(region.height());
-        let display_right = i64::from(bounds.x) + i64::from(bounds.width);
-        let display_bottom = i64::from(bounds.y) + i64::from(bounds.height);
-
-        if region.x() >= bounds.x
-            && region.y() >= bounds.y
-            && region_right <= display_right
-            && region_bottom <= display_bottom
-        {
+        if desktop_bounds(display).is_some_and(|bounds| chosen.is_on(bounds)) {
             0.0
         } else {
             f64::INFINITY
@@ -362,10 +352,7 @@ fn prepare_display(score: impl Fn(&SCDisplay) -> f64) -> Result<PreparedDisplay>
         .min_by(|left, right| score(left).total_cmp(&score(right)))
         .context("ScreenCaptureKit returned no displays")?;
 
-    anyhow::ensure!(
-        score(&display).is_finite(),
-        "capture region crosses a display boundary"
-    );
+    anyhow::ensure!(score(&display).is_finite(), DISPLAYS_CHANGED);
     let desktop_bounds = desktop_bounds(&display).context("display has invalid bounds")?;
     let window_regions = visible_window_regions(&content, desktop_bounds);
     let own_apps = content

@@ -7,7 +7,7 @@ use gpui_kit::SharedString;
 use sharer::{
     config::AppConfig,
     presentation::{self, format_size},
-    upload::UploaderKind,
+    upload::{UploadTarget, UploaderKind},
 };
 
 use super::number::{clock, percent, percentage};
@@ -261,6 +261,11 @@ pub(crate) const OWN_SERVER: &str = "your server";
 /// Where a configuration uploads to: the provider, or the address of the own server.
 pub(crate) fn host(config: &AppConfig) -> SharedString {
     host_at(config.uploader_kind, &config.uploader_url)
+}
+
+/// The same for an upload that was prepared before.
+pub(crate) fn host_of(target: &UploadTarget) -> SharedString {
+    host_at(target.kind, &target.custom_url)
 }
 
 /// The same for a host that is only being chosen.

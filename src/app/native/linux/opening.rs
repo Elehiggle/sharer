@@ -59,11 +59,13 @@ fn use_first(launchers: Vec<Command>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
+
     use super::{super::software_rendering_command, *};
 
     #[test]
     fn a_program_that_is_opened_chooses_its_own_driver() {
-        let mut command = software_rendering_command(|_| true).unwrap();
+        let mut command = software_rendering_command(iter::empty()).unwrap();
 
         assert!(command.get_envs().any(|(_, value)| value.is_some()));
 

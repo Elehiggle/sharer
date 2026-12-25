@@ -12,6 +12,11 @@ pub(crate) mod testing;
 mod tests;
 mod whereabouts;
 
+#[cfg(any(
+    target_os = "macos",
+    all(test, feature = "driver", target_os = "linux")
+))]
+use std::sync::mpsc;
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -172,6 +177,8 @@ struct Shell {
     afterglow: Afterglow,
     /// Consumed by the first window, whose graphics device shows what is really in use.
     renderer: Option<RendererPreference>,
+    /// What nobody has read yet of the requests of other starts.
+    requests: async_channel::Receiver<Request>,
     failure: StartupError,
     reporter: Reporter,
     _subscriptions: [Subscription; 2],
@@ -195,7 +202,11 @@ pub(super) fn start(cx: &mut App, launch: Launch) {
         cx.on_window_closed(window_vanished),
         cx.on_app_quit(|cx| {
             remember_place(cx);
-            cx.update_global(|shell: &mut Shell, _| shell.tray = None);
+            cx.update_global(|shell: &mut Shell, _| {
+                // Another start of `ShareR` waits for the end of this one instead of asking it.
+                shell.requests.close();
+                shell.tray = None;
+            });
             self::desktop(cx).update(cx, |desktop, _| desktop.finish_before_the_end());
 
             async {}
@@ -218,6 +229,7 @@ pub(super) fn start(cx: &mut App, launch: Launch) {
         selection: None,
         afterglow: Afterglow::default(),
         renderer: Some(renderer),
+        requests: requests.clone(),
         failure,
         reporter: Reporter::default(),
         _subscriptions: subscriptions,
@@ -259,6 +271,7 @@ fn forward<T>(
                     DesktopEvent::Hotkey(_)
                         | DesktopEvent::TrayMenu(_)
                         | DesktopEvent::TrayClick(_)
+                        | DesktopEvent::Started(_)
                         | DesktopEvent::Asked(Request::Start(_))
                         | DesktopEvent::Job(_)
                 );
@@ -289,10 +302,23 @@ fn forward<T>(
 /// No window has ever opened.
 fn give_up(error: anyhow::Error, cx: &mut App) {
     #[cfg(target_os = "linux")]
-    if cx.global::<Shell>().renderer == Some(RendererPreference::Auto) {
+    if desktop(cx).read(cx).pending.restart == super::desktop::Restart::Decided {
+        let shell = cx.global_mut::<Shell>();
+        let requests = shell.requests.clone();
+
         // Its icon would survive a program that replaces itself.
-        cx.global_mut::<Shell>().tray = None;
-        super::native::retry_in_software();
+        shell.tray = None;
+        // Whoever has no answer yet asks the next program. The others rely on this one.
+        requests.close();
+        let owed = desktop(cx).update(cx, |desktop, _| {
+            for request in std::iter::from_fn(|| requests.try_recv().ok()) {
+                desktop.handle(DesktopEvent::Asked(request), Instant::now());
+            }
+
+            desktop.pending.owed
+        });
+
+        super::native::retry_in_software(owed);
     }
 
     let failure = cx.global::<Shell>().failure.clone();
@@ -431,8 +457,10 @@ async fn perform(effect: Effect, cx: &mut AsyncApp) {
 
         Effect::PickCaptureFolder(current) => pick_capture_folder(current, cx).await,
 
-        Effect::Report(error) => cx.read_global(|shell: &Shell, _| {
-            shell.reporter.window_failed(&error);
+        Effect::Report(error) => cx.read_global(|shell: &Shell, cx| {
+            let held = shell.desktop.read(cx).state.held.len();
+
+            shell.reporter.window_failed(&error, held);
         }),
 
         Effect::Abort(error) => cx.update(|cx| give_up(error, cx)),
@@ -1473,13 +1501,35 @@ fn visible_place(standing: Standing, place: Option<(i32, i32)>) -> Option<(i32, 
     place.filter(|_| standing == Standing::InFront)
 }
 
+/// Let a thread know that nobody waits for its selection any more.
+///
+/// Nothing is ever sent. The channel closes, and so it does without the subscription.
+#[cfg(any(
+    target_os = "macos",
+    all(test, feature = "driver", target_os = "linux")
+))]
+fn notice_withdrawal(cx: &mut App) -> (mpsc::Receiver<()>, Subscription) {
+    let desktop = desktop(cx);
+    let (open, withdrawn) = mpsc::channel();
+    // A shortcut can be faster than the window, which leaves the screen first.
+    let mut open = (!desktop.read(cx).is_selection_withdrawn()).then_some(open);
+    let watch = cx.observe(&desktop, move |desktop, cx| {
+        if desktop.read(cx).is_selection_withdrawn() {
+            drop(open.take());
+        }
+    });
+
+    (withdrawn, watch)
+}
+
 /// macOS brings its own selection tool for screenshots, which takes regions and windows.
 #[cfg(target_os = "macos")]
 async fn select_region_natively(request: RegionRequest, cx: &mut AsyncApp) {
+    let (withdrawn, _watch) = cx.update(notice_withdrawal);
     let (request, result, landing) = cx
         .background_executor()
         .spawn(async move {
-            let result = request.capture_natively();
+            let result = request.capture_natively(&withdrawn);
             let picture = || Cut::whole(result.as_ref().ok()?.as_ref()?);
             let landing = contained(picture).flatten();
 
@@ -1488,6 +1538,8 @@ async fn select_region_natively(request: RegionRequest, cx: &mut AsyncApp) {
         .await;
 
     cx.update(|cx| {
+        // The tool was on the screen until now, and another capture can follow at once.
+        leave_an_afterglow(CAPTURE_HIDE_DELAY, cx);
         act(cx, |desktop| match result {
             Ok(Some(payload)) => {
                 if let Some(landing) = landing {

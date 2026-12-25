@@ -15,6 +15,7 @@ use sharer::{
 use super::harness::{TestApp, words};
 use crate::{
     app::{
+        capture::upload_options,
         desktop::Desktop,
         history::HistoryRow,
         job::JobSource,
@@ -38,11 +39,13 @@ fn question(target: &str) -> Confirmation {
         id: 7,
         filename: name.into_owned(),
         local_path: target.to_owned(),
-        size_bytes: 248_000,
+        size_bytes: 300_000,
         delete_url: SECRET.to_owned(),
         ..HistoryEntry::default()
     };
     let row = HistoryRow {
+        // Another program has made it smaller.
+        size_bytes: 248_000,
         delete_link: SECRET.to_owned(),
         ..HistoryRow::default()
     };
@@ -717,6 +720,8 @@ fn a_copied_text_can_be_read_before_it_goes_out(cx: &mut TestAppContext) {
         "text/plain; charset=utf-8".to_owned(),
     );
 
+    let options = app.config(upload_options).unwrap();
+
     ask(
         &mut app,
         Confirmation {
@@ -724,7 +729,10 @@ fn a_copied_text_can_be_read_before_it_goes_out(cx: &mut TestAppContext) {
             description: "Anyone with the link can read it.".into(),
             target: text.filename.clone(),
             action_label: "Upload",
-            action: ConfirmedAction::UploadText(Box::new(text)),
+            action: ConfirmedAction::UploadText {
+                text: Box::new(text),
+                options: Box::new(options),
+            },
         },
     );
     assert!(app.says("Meeting notes\n1. Costs"));

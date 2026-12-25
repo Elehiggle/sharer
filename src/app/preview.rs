@@ -15,7 +15,7 @@ use sharer::presentation::format_size;
 
 use super::{
     desktop::Desktop,
-    picture_file::{self, Bounds, Contents},
+    picture_file::{self, Bounds, Contents, Stamp},
     state::Preview,
 };
 use crate::ui::words;
@@ -36,6 +36,8 @@ struct PreviewRequest {
 struct PreviewReply {
     request: PreviewRequest,
     preview: Preview,
+    /// What the file was like just before it was read.
+    stamp: Option<Stamp>,
 }
 
 pub(super) struct Previewer {
@@ -45,6 +47,8 @@ pub(super) struct Previewer {
     current_generation: Arc<Mutex<u64>>,
     generation: u64,
     path: PathBuf,
+    /// What the file was like whose preview is shown.
+    decoded: Option<Stamp>,
     pending: Option<PreviewRequest>,
 }
 
@@ -65,6 +69,7 @@ impl Previewer {
             current_generation,
             generation: 0,
             path: PathBuf::new(),
+            decoded: None,
             pending: None,
         }
     }
@@ -83,6 +88,7 @@ impl Previewer {
 
         match self.replies.try_recv() {
             Ok(reply) if self.accepts(&reply) => {
+                self.decoded = reply.stamp;
                 *preview = reply.preview;
                 changed = true;
             }
@@ -96,6 +102,16 @@ impl Previewer {
         }
 
         changed | self.send_pending(preview)
+    }
+
+    /// The file whose preview is shown, and what it was like. Nothing while it is being read.
+    pub(super) fn source(&self) -> Option<(&Path, Stamp)> {
+        Some((&self.path, self.decoded?))
+    }
+
+    /// Read the file again as soon as the preview is refreshed.
+    pub(super) fn forget_source(&mut self) {
+        self.path.clear();
     }
 
     pub(super) fn suspend(&mut self) {
@@ -126,6 +142,7 @@ impl Previewer {
         let mut current = lock(&self.current_generation);
 
         self.generation = self.generation.wrapping_add(1);
+        self.decoded = None;
         *current = self.generation;
         let _ = self.replies.try_recv();
     }
@@ -173,6 +190,11 @@ impl Desktop {
             .previewer
             .refresh(&latest.receipt.local_path, &mut latest.preview);
 
+        // The last size stays while the same file is read again.
+        if let Some((_, stamp)) = self.previewer.source() {
+            latest.file_bytes = stamp.file_bytes;
+        }
+
         if changed {
             self.retire(before);
             self.relieve_landing();
@@ -216,6 +238,7 @@ fn decode_requests(
             continue;
         }
 
+        let stamp = Stamp::of(&request.path);
         let preview = load_preview(&request.path).unwrap_or_else(|_| {
             unavailable("Preview could not be loaded. Try opening the local file.")
         });
@@ -225,8 +248,11 @@ fn decode_requests(
         // There is one request per generation, and a new generation empties the channel.
         // The slot is therefore free, and waiting for it would block the interface.
         if *current == request.generation
-            && let Err(TrySendError::Disconnected(_)) =
-                replies.try_send(PreviewReply { request, preview })
+            && let Err(TrySendError::Disconnected(_)) = replies.try_send(PreviewReply {
+                request,
+                preview,
+                stamp,
+            })
         {
             return;
         }

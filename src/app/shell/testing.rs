@@ -74,6 +74,7 @@ impl TestDesktop {
             selection: None,
             afterglow: Afterglow::default(),
             renderer: None,
+            requests: async_channel::unbounded().1,
             failure: StartupError::default(),
             reporter: Reporter::default(),
             _subscriptions: subscriptions,
@@ -133,6 +134,13 @@ impl TestDesktop {
             .iter()
             .map(|record| storage.insert_history(record).unwrap())
             .collect()
+    }
+
+    /// Remove a record without a question, as another program can do it.
+    pub(crate) fn take_from_archive(&self, id: i64) {
+        let storage = PlatformStorage::open_in(self.directory.path()).unwrap();
+
+        storage.remove_history(id).unwrap();
     }
 
     /// Write a link into a record, as the worker does when an upload has arrived.

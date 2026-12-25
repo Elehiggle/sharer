@@ -70,6 +70,7 @@ use crate::{
     cli::DesktopOptions,
     hotkeys::{self, Hotkeys},
     keep::refuges,
+    recording::draft,
     single_instance::{self, Acquire, RepeatLaunch, Request},
 };
 
@@ -91,11 +92,13 @@ fn run_until_quit(options: DesktopOptions) -> Result<()> {
     // On Linux this removes variables from the environment, which is only sound before the
     // first thread has started.
     let application = native::application(options.renderer)?;
-    let task = options.task.map(Request::Start);
     let repeat_launch = if options.require_tor {
         RepeatLaunch::RequireProxy
     } else {
-        task.or_else(|| options.show_on_start.then_some(Request::Show))
+        options
+            .task
+            .map(Request::Start)
+            .or_else(|| options.show_on_start.then_some(Request::Show))
             .map_or(RepeatLaunch::KeepHidden, RepeatLaunch::Ask)
     };
     let (_instance_guard, requests) = match single_instance::acquire(&config_dir, repeat_launch)? {
@@ -136,8 +139,14 @@ fn run_until_quit(options: DesktopOptions) -> Result<()> {
     )?;
 
     // Nobody ran yet who could have done it.
-    if let Some(task) = task {
-        events.try_send(DesktopEvent::Asked(task))?;
+    if let Some(task) = options.task {
+        events.try_send(DesktopEvent::Started(task))?;
+    }
+
+    let left_behind = draft::recover(&draft::folder()?);
+
+    if !left_behind.is_empty() {
+        events.try_send(DesktopEvent::LeftBehind(left_behind))?;
     }
 
     let startup_error = StartupError::default();
@@ -239,6 +248,12 @@ fn start(cx: &mut App, startup: Startup) -> Result<()> {
     .context("failed to prepare the desktop application")?;
 
     desktop.state.other_copy_at_login = other_copy_at_login;
+
+    #[cfg(target_os = "linux")]
+    if native::can_retry_in_software(renderer) {
+        desktop.pending.restart = desktop::Restart::Possible;
+    }
+
     desktop.check_for_updates_at_start();
 
     shell::start(

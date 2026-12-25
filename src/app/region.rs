@@ -4,6 +4,8 @@
 //! A screenshot is cut out of the desktop as it was then, and only a recording looks at it again.
 //! The overlay windows belong to the interface.
 
+#[cfg(any(target_os = "macos", all(test, unix)))]
+use std::process::{Child, Command, Output, Stdio};
 use std::{
     path::PathBuf,
     sync::{Arc, mpsc},
@@ -12,6 +14,8 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use gpui_kit::{App, RenderImage, Task};
+#[cfg(any(target_os = "macos", all(test, unix)))]
+use rustix::process::{Pid, Signal, kill_process};
 #[cfg(target_os = "macos")]
 use sharer::upload::UploadPayload;
 use sharer::{
@@ -42,6 +46,12 @@ use crate::{
 };
 
 pub(super) const DISPLAY_GONE: &str = "the selected display is no longer available";
+/// How often somebody looks whether the selection tool of macOS has ended.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+const TOOL_CHECK: Duration = Duration::from_millis(20);
+/// So many checks it may take to leave by itself, which is half a second.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+const LAST_CHECKS: u32 = 25;
 
 /// Validated options that stay fixed while the user drags a rectangle.
 #[derive(Clone, Debug)]
@@ -142,20 +152,27 @@ impl RegionRequest {
     /// A window comes without its shadow, as on the other systems.
     /// Its surroundings would be black wherever a host or a program ignores transparency.
     ///
-    /// Returns `None` when the selection was canceled.
+    /// Returns `None` when the selection was canceled, there or by closing `withdrawn`.
     #[cfg(target_os = "macos")]
-    pub(crate) fn capture_natively(&self) -> Result<Option<UploadPayload>> {
+    pub(crate) fn capture_natively(
+        &self,
+        withdrawn: &mpsc::Receiver<()>,
+    ) -> Result<Option<UploadPayload>> {
         let filename_stem = crate::naming::screenshot_stem(&self.naming)?;
         let directory = tempfile::Builder::new()
             .prefix("sharer-capture-")
             .tempdir()
             .context("failed to create a temporary capture directory")?;
         let path = directory.path().join("capture.png");
-        let output = std::process::Command::new("/usr/sbin/screencapture")
-            .args(["-i", "-o", "-x", "-t", "png"])
-            .arg(&path)
-            .output()
-            .context("failed to launch the macOS capture tool")?;
+        let mut tool = Command::new("/usr/sbin/screencapture");
+
+        tool.args(["-i", "-o", "-x", "-t", "png"]).arg(&path);
+
+        let Some(output) = run_until_withdrawn(&mut tool, withdrawn)
+            .context("failed to launch the macOS capture tool")?
+        else {
+            return Ok(None);
+        };
 
         if path.is_file() {
             let mut payload = UploadPayload::from_generated_path(&path)
@@ -199,7 +216,7 @@ impl RegionRequest {
             }
 
             SelectionPurpose::Recording => (
-                RegionTarget::Recording(screen.desktop_region(region)?),
+                RegionTarget::Recording(screen.chosen_region(region)?),
                 cut_out
                     .and_then(Result::ok)
                     .and_then(|cut_out| cut_out.landing),
@@ -235,6 +252,56 @@ impl RegionRequest {
     }
 }
 
+/// Wait for the end of a program, or end it once `withdrawn` closes.
+///
+/// Returns `None` if it had to be ended.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn run_until_withdrawn(
+    program: &mut Command,
+    withdrawn: &mpsc::Receiver<()>,
+) -> std::io::Result<Option<Output>> {
+    let mut child = program
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    while child.try_wait()?.is_none() {
+        let word = withdrawn.recv_timeout(TOOL_CHECK);
+        let is_withdrawn = word == Err(mpsc::RecvTimeoutError::Disconnected);
+
+        // It may have ended meanwhile. What was chosen before the withdrawal is kept,
+        // as it is with the overlays.
+        if is_withdrawn && child.try_wait()?.is_none() {
+            end(&mut child)?;
+
+            return Ok(None);
+        }
+    }
+
+    child.wait_with_output().map(Some)
+}
+
+/// Ask a program to leave, and end it if it does not listen.
+///
+/// It gets the signal of Ctrl+C in a terminal, which not every program follows.
+/// Apple does not say what its own tool does with it.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn end(program: &mut Child) -> std::io::Result<()> {
+    kill_process(Pid::from_child(program), Signal::INT)?;
+
+    for _ in 0..LAST_CHECKS {
+        if program.try_wait()?.is_some() {
+            return Ok(());
+        }
+
+        std::thread::sleep(TOOL_CHECK);
+    }
+
+    program.kill()?;
+    program.wait().map(drop)
+}
+
 /// The chosen part of the frozen desktop. Everything else of it can be released.
 #[derive(Debug)]
 pub(crate) struct CutOut {
@@ -266,7 +333,7 @@ impl RegionChoice {
     pub(super) const fn recorded(&self) -> Option<capture::DesktopRegion> {
         match &self.target {
             RegionTarget::Screenshot(_) => None,
-            RegionTarget::Recording(region) => Some(*region),
+            RegionTarget::Recording(chosen) => Some(chosen.region()),
         }
     }
 }
@@ -277,7 +344,7 @@ pub(crate) const NO_RECORDING: &str = "Recording needs an X11 session on this de
 #[derive(Debug)]
 enum RegionTarget {
     Screenshot(RegionPixels),
-    Recording(capture::DesktopRegion),
+    Recording(capture::ChosenRegion),
 }
 
 impl Desktop {
@@ -294,6 +361,7 @@ impl Desktop {
             // A worker that has just stopped by itself reports the result on its own.
             let _ = stop.send(());
 
+            self.pending.owed = None;
             self.finish_recording();
 
             return;
@@ -413,12 +481,16 @@ impl Desktop {
 
     /// Somebody decided against a capture, so there is nothing to report but that.
     pub(super) fn capture_canceled(&mut self, what: &'static str) {
+        self.pending.owed = None;
+
         if self.state.window == WindowPresence::Closed {
             // Whoever opens the window later wants to see the latest result.
             self.show_latest_outcome();
         } else {
             self.tell(Status::ready(what));
         }
+
+        self.turn_to_left_behind();
     }
 
     /// The desktop could not be frozen, shown, or cropped.
@@ -473,8 +545,8 @@ impl Desktop {
                 self.restore_window(request);
             }
 
-            RegionTarget::Recording(region) => {
-                self.start_recording(request, region, filename_stem, now);
+            RegionTarget::Recording(chosen) => {
+                self.start_recording(request, chosen, filename_stem, now);
             }
         }
 
@@ -525,13 +597,7 @@ impl Desktop {
     }
 
     fn withdraw_for(&mut self, next: Option<TrayAction>) {
-        let Work::Selecting(purpose) = self.state.work else {
-            return;
-        };
-        // Nobody can take the selection tool of macOS off the screen from here.
-        let is_native = cfg!(target_os = "macos") && purpose == SelectionPurpose::Screenshot;
-
-        if !is_native {
+        if matches!(self.state.work, Work::Selecting(_)) {
             self.withdrawal = Some(Withdrawal {
                 next,
                 is_window_owed: false,
@@ -602,15 +668,17 @@ impl Desktop {
     fn start_recording(
         &mut self,
         request: &RegionRequest,
-        region: capture::DesktopRegion,
+        chosen: capture::ChosenRegion,
         filename_stem: String,
         now: Instant,
     ) {
         let (stop, stop_receiver) = mpsc::channel();
         let limits = request.recording;
 
+        let region = chosen.region();
         let size = frame_size(region, request.capture_resolution, limits.format);
 
+        self.pending.owed = None;
         self.begin_attempt();
         self.measure_landing(size);
         self.recording_stop = Some(stop);
@@ -633,7 +701,7 @@ impl Desktop {
         self.progress.reset();
         let job = Job {
             source: JobSource::Recording {
-                region,
+                region: chosen,
                 stop: stop_receiver,
                 filename_stem,
                 frames_per_second: limits.frames_per_second,

@@ -1,5 +1,4 @@
 use std::{
-    ffi::OsString,
     fs::File,
     io::{Cursor, Write as _},
     path::{Path, PathBuf},
@@ -12,7 +11,7 @@ use std::{
 use super::{MAX_DIAGNOSTIC_BYTES, Mp4Writer, Queue, complete_length, diagnostic_tail};
 
 use crate::recording::{
-    Added, Ending, FrameWriter, RecordingCallbacks, RecordingSettings, add_cover, cover,
+    Added, Ending, FrameWriter, RecordingCallbacks, RecordingSettings, add_cover, cover, draft,
     record_frames,
 };
 use sharer::{
@@ -22,20 +21,9 @@ use sharer::{
 
 const TEST_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Names in the temporary directory that a recording could leave behind.
-fn named_recordings() -> Vec<OsString> {
-    std::fs::read_dir(std::env::temp_dir())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .filter(|name| {
-            Path::new(name)
-                .extension()
-                .is_some_and(|extension| extension == "mp4")
-        })
-        .collect()
-}
-
 /// Keep a finished recording under a name, for tools that open files.
+///
+/// Whatever `FFmpeg` has written, it may go out without a question about metadata.
 fn save(output: File, length: u64, directory: &Path) -> (UploadPayload, PathBuf) {
     let mut payload = UploadPayload::from_reader(
         output,
@@ -44,6 +32,11 @@ fn save(output: File, length: u64, directory: &Path) -> (UploadPayload, PathBuf)
         "video/mp4".into(),
     );
     let saved = payload.save_generated_copy(directory).unwrap();
+
+    UploadPayload::from_path(&saved)
+        .unwrap()
+        .remove_exif()
+        .unwrap();
 
     (payload, saved)
 }
@@ -147,7 +140,8 @@ fn a_cut_file_ends_after_its_last_complete_fragment() {
 #[test]
 #[ignore = "requires FFmpeg with libx264 on PATH"]
 fn ffmpeg_that_dies_leaves_the_complete_fragments() {
-    let mut writer = Mp4Writer::new((64, 48), 30, TEST_MAX_BYTES).unwrap();
+    let mut writer =
+        Mp4Writer::new(tempfile::tempfile().unwrap(), (64, 48), 30, TEST_MAX_BYTES).unwrap();
 
     for _ in 0..90 {
         assert_ne!(
@@ -184,7 +178,13 @@ fn a_desktop_without_changes_is_recorded_for_as_long_as_it_was() {
 /// Record for a second, with a new frame every tenth of it if something has changed.
 fn check_timing(mut has_changed: impl FnMut() -> bool) {
     let dimensions = (65, 49);
-    let writer = Mp4Writer::new(dimensions, 30, TEST_MAX_BYTES).unwrap();
+    let writer = Mp4Writer::new(
+        tempfile::tempfile().unwrap(),
+        dimensions,
+        30,
+        TEST_MAX_BYTES,
+    )
+    .unwrap();
     let (_sender, receiver) = mpsc::channel();
     let started = Instant::now();
     let mut recording = record_frames(
@@ -263,17 +263,20 @@ fn check_timing(mut has_changed: impl FnMut() -> bool) {
 
 #[test]
 #[ignore = "requires FFmpeg with libx264 on PATH"]
-fn a_running_recording_has_no_name_that_could_outlive_a_kill() {
-    let mut writer = Mp4Writer::new((64, 48), 30, TEST_MAX_BYTES).unwrap();
+fn a_running_recording_outlives_a_kill_only_until_the_next_start() {
+    let folder = tempfile::tempdir().unwrap();
+    let (output, draft) = draft::create(folder.path()).unwrap();
+    let mut writer = Mp4Writer::new(output, (64, 48), 30, TEST_MAX_BYTES).unwrap();
 
     assert_eq!(
         writer.add_rgba(Some(vec![255; 64 * 48 * 4]), 0).unwrap(),
         Added::Kept
     );
-    assert_eq!(named_recordings(), Vec::<OsString>::new());
-    let length = writer.finish(1).unwrap().length;
-
-    assert!(length > 0);
+    // Nobody is left who could tidy up.
+    std::mem::forget(draft);
+    drop(writer);
+    assert!(draft::recover(folder.path()).is_empty());
+    assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
 }
 
 #[test]
@@ -287,7 +290,8 @@ fn players_are_told_which_colors_the_numbers_mean() {
     ];
     let (width, height) = (256, 64);
     let row = COLORS.map(|color| color.repeat(width / 4)).concat();
-    let mut writer = Mp4Writer::new((256, 64), 30, TEST_MAX_BYTES).unwrap();
+    let mut writer =
+        Mp4Writer::new(tempfile::tempfile().unwrap(), (256, 64), 30, TEST_MAX_BYTES).unwrap();
 
     for _ in 0..5 {
         writer.add_rgba(Some(row.repeat(height)), 0).unwrap();
@@ -351,7 +355,8 @@ fn players_are_told_which_colors_the_numbers_mean() {
 #[test]
 #[ignore = "requires FFmpeg with libx264 on PATH"]
 fn early_capture_failure_terminates_ffmpeg() {
-    let writer = Mp4Writer::new((64, 48), 30, TEST_MAX_BYTES).unwrap();
+    let writer =
+        Mp4Writer::new(tempfile::tempfile().unwrap(), (64, 48), 30, TEST_MAX_BYTES).unwrap();
     let (_sender, receiver) = mpsc::channel();
     let started = Instant::now();
     let result = record_frames(
@@ -378,10 +383,10 @@ fn early_capture_failure_terminates_ffmpeg() {
 #[test]
 #[ignore = "requires FFmpeg with libx264 on PATH"]
 fn stopping_immediately_still_finishes_the_first_frame() {
-    let writer = Mp4Writer::new((64, 48), 30, TEST_MAX_BYTES).unwrap();
+    let writer =
+        Mp4Writer::new(tempfile::tempfile().unwrap(), (64, 48), 30, TEST_MAX_BYTES).unwrap();
     let (sender, receiver) = mpsc::channel();
-
-    sender.send(()).unwrap();
+    let mut captures = 0;
     let recording = record_frames(
         writer,
         &receiver,
@@ -395,13 +400,24 @@ fn stopping_immediately_still_finishes_the_first_frame() {
         },
         RecordingCallbacks {
             now: Instant::now,
-            capture: || Ok(Some(vec![255; 64 * 48 * 4])),
+            capture: || {
+                captures += 1;
+
+                // Nothing is kept of a frame that is taken while somebody stops it.
+                if captures == 2 {
+                    sender.send(()).unwrap();
+                }
+
+                Ok(Some(vec![255; 64 * 48 * 4]))
+            },
         },
     )
     .unwrap();
 
+    assert_eq!(captures, 2);
     assert!(recording.length > 0);
-    let mut writer = Mp4Writer::new((64, 48), 30, TEST_MAX_BYTES).unwrap();
+    let mut writer =
+        Mp4Writer::new(tempfile::tempfile().unwrap(), (64, 48), 30, TEST_MAX_BYTES).unwrap();
 
     assert!(writer.add_rgba(Some(vec![0; 3]), 0).is_err());
 }
@@ -410,7 +426,7 @@ fn stopping_immediately_still_finishes_the_first_frame() {
 #[ignore = "requires FFmpeg with libx264 on PATH"]
 fn file_limit_finishes_a_playable_partial_recording() {
     let max_bytes = 2 * 1024 * 1024;
-    let writer = Mp4Writer::new((256, 256), 30, max_bytes).unwrap();
+    let writer = Mp4Writer::new(tempfile::tempfile().unwrap(), (256, 256), 30, max_bytes).unwrap();
     let (_sender, receiver) = mpsc::channel();
     let mut random = 1_u32;
     let recording = record_frames(
@@ -462,13 +478,13 @@ fn live_desktop_capture_saves_a_playable_mp4() {
     let region = screens
         .first()
         .unwrap()
-        .desktop_region(NormalizedRegion::new([0.05, 0.05, 0.2, 0.2]))
+        .chosen_region(NormalizedRegion::new([0.05, 0.05, 0.2, 0.2]))
         .unwrap();
 
     drop(screens);
     let (_sender, receiver) = mpsc::channel();
     let mut recorded = crate::recording::capture_region(
-        region,
+        &region,
         &receiver,
         "desktop-smoke",
         RecordingSettings {

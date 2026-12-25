@@ -2,6 +2,7 @@
 
 use std::{
     cell::RefCell,
+    ffi::OsString,
     io::{Error as IoError, ErrorKind, Result as IoResult},
     ops::Range,
     path::{Path, PathBuf},
@@ -127,13 +128,39 @@ fn is_lock(error: &rusqlite::Error) -> bool {
 ///
 /// Returns an error when no configuration directory is available.
 pub fn config_directory() -> Result<PathBuf> {
-    if let Some(path) = std::env::var_os("SHARER_CONFIG_DIR").filter(|path| !path.is_empty()) {
-        return Ok(PathBuf::from(path));
-    }
+    chosen_directory(
+        std::env::var_os("SHARER_CONFIG_DIR"),
+        ProjectDirs::config_dir,
+    )
+    .context("configuration directory unavailable")
+}
 
-    ProjectDirs::from("re", "", "sharer")
-        .map(|directories| directories.config_dir().to_owned())
-        .context("configuration directory unavailable")
+/// Resolve the directory for large files that belong to this computer alone.
+///
+/// Windows can copy the settings to a server at every sign-out, or keep them there.
+///
+/// # Errors
+///
+/// Returns an error when no such directory is available.
+pub fn local_data_directory() -> Result<PathBuf> {
+    chosen_directory(
+        std::env::var_os("SHARER_CONFIG_DIR"),
+        ProjectDirs::data_local_dir,
+    )
+    .context("data directory unavailable")
+}
+
+/// The directory of a profile that somebody has chosen holds everything.
+fn chosen_directory(
+    chosen: Option<OsString>,
+    usual: impl FnOnce(&ProjectDirs) -> &Path,
+) -> Option<PathBuf> {
+    chosen
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            ProjectDirs::from("re", "", "sharer").map(|directories| usual(&directories).to_owned())
+        })
 }
 
 impl PlatformStorage {
@@ -819,13 +846,30 @@ mod tests {
     use std::{io::ErrorKind, path::Path, time::Duration};
 
     use anyhow::Context as _;
+    use directories::ProjectDirs;
 
     use super::{
         LocalFile, PlatformStorage, Storage as _, capture_directory_in,
-        capture_directory_needs_default, capture_directory_or_default, default_capture_directory,
-        look_for_local_file,
+        capture_directory_needs_default, capture_directory_or_default, chosen_directory,
+        default_capture_directory, look_for_local_file,
     };
     use crate::history::HistoryEntry;
+
+    #[test]
+    fn only_a_chosen_directory_holds_settings_and_large_files() {
+        let settings = |chosen: Option<&str>| {
+            chosen_directory(chosen.map(Into::into), ProjectDirs::config_dir).unwrap()
+        };
+        let large = |chosen: Option<&str>| {
+            chosen_directory(chosen.map(Into::into), ProjectDirs::data_local_dir).unwrap()
+        };
+
+        assert_eq!(settings(Some("stick")), Path::new("stick"));
+        assert_eq!(large(Some("stick")), Path::new("stick"));
+        assert_eq!(large(Some("")), large(None));
+        // macOS has one directory for both. Only Windows copies one of them to a server.
+        assert_eq!(settings(None) == large(None), cfg!(target_os = "macos"));
+    }
 
     #[test]
     fn relative_capture_directories_fall_back_to_the_user_pictures_folder() {

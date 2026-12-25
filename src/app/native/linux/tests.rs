@@ -172,6 +172,33 @@ fn the_software_driver_of_the_running_architecture_is_preferred() {
 }
 
 #[test]
+fn another_attempt_repeats_the_first_action_only_if_it_has_not_happened() {
+    let repeated =
+        |arguments: &[&str], owed| arguments_of_retry(arguments.iter().map(OsString::from), owed);
+    let others = ["--renderer", "auto", "--require-proxy"];
+
+    for start in [&["--start", "clipboard"], &["--start=clipboard"] as &[&str]] {
+        let arguments = [&others[..2], start, &others[2..]].concat();
+
+        assert_eq!(repeated(&arguments, None), others);
+
+        // Another start can want something else by now.
+        for (task, start) in [
+            (Task::Clipboard, "--start=clipboard"),
+            (Task::Region, "--start=region"),
+        ] {
+            assert_eq!(
+                repeated(&arguments, Some(task)),
+                [&[start], &others[..]].concat()
+            );
+        }
+    }
+
+    assert_eq!(repeated(&["--background"], None), [""; 0]);
+    assert_eq!(repeated(&[], Some(Task::Screen)), ["--start=screen"]);
+}
+
+#[test]
 #[ignore = "requires an X server with a window manager"]
 fn a_minimized_window_can_be_hidden_and_comes_back_on_the_screen() {
     let (_alone, x11) = connect();

@@ -7,7 +7,7 @@
 
 mod caption;
 mod drop;
-mod pointer;
+pub(super) mod pointer;
 mod second_press;
 mod title;
 
@@ -560,10 +560,11 @@ impl MainView {
     ///
     /// The next press of Tab then leads into the page instead of to the title bar.
     fn resting_focus(&self, window: &Window, cx: &App) -> FocusHandle {
-        match (&self.setup, self.page) {
-            (Some(setup), _) => setup.focus_handle(cx),
-            (None, Page::Capture) => self.capture.read(cx).resting_focus(window, cx).clone(),
-            (None, _) => self.page_focus(cx),
+        match (&self.setup, self.page, &self.history) {
+            (Some(setup), ..) => setup.focus_handle(cx),
+            (None, Page::Capture, _) => self.capture.read(cx).resting_focus(window, cx).clone(),
+            (None, Page::History, Some(history)) => history.read(cx).resting_focus(window).clone(),
+            _ => self.page_focus(cx),
         }
     }
 

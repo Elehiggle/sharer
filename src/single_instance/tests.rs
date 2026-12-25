@@ -1,5 +1,5 @@
 use std::{
-    fs,
+    fs, iter,
     path::Path,
     sync::{Arc, Barrier},
     thread,
@@ -9,8 +9,8 @@ use std::{
 use async_channel::Receiver;
 
 use super::{
-    Acquire, InstanceGuard, LOCK_FILE, OLD_ENDPOINT_FILE, RepeatLaunch, Request, STARTUP_TIMEOUT,
-    acquire, platform::ask,
+    Acquire, InstanceGuard, LOCK_FILE, OLD_ENDPOINT_FILE, RepeatLaunch, Request, Requests,
+    STARTUP_TIMEOUT, acquire, platform::ask,
 };
 use crate::cli::Task;
 
@@ -42,6 +42,29 @@ fn a_second_start_asks_the_first_one_until_that_ends() {
     assert!(requests.is_closed(), "the listener has ended");
     assert!(ask(profile.path(), Request::Show).is_err());
     assert!(!is_running(profile.path(), SHOW));
+}
+
+#[test]
+fn only_the_same_request_in_a_row_is_merged_and_never_a_recording() {
+    let (queue, arrived) = async_channel::unbounded();
+    let mut requests = Requests::new(queue);
+    let recording = Request::Start(Task::Recording);
+    let region = Request::Start(Task::Region);
+    let asked = [Request::Show, region, region, recording, recording, region];
+    let expected = [Request::Show, region, recording, recording, region];
+
+    for request in asked {
+        assert!(requests.pass_on(request));
+    }
+
+    assert_eq!(
+        iter::from_fn(|| arrived.try_recv().ok()).collect::<Vec<_>>(),
+        expected
+    );
+
+    // Whoever asks for the same later wants it once more.
+    assert!(requests.pass_on(region));
+    assert_eq!(arrived.try_recv(), Ok(region));
 }
 
 /// The address of a socket has only room for about a hundred bytes.

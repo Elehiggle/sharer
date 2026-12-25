@@ -6,7 +6,11 @@
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{Arc, atomic::AtomicBool, mpsc::Sender},
+    sync::{
+        Arc,
+        atomic::AtomicBool,
+        mpsc::{Receiver, Sender},
+    },
     time::{Duration, Instant},
 };
 
@@ -17,13 +21,13 @@ use sharer::{
     config::{AppConfig, TrayClickAction},
     presentation::TRAY,
     storage::PlatformStorage,
-    upload::{UploadCancellation, UploadTarget},
+    upload::{UploadCancellation, UploadPayload, UploadTarget},
 };
 
 use super::{
     capture::ScreenCapture,
     copying::Copying,
-    disk::{self, Question},
+    disk::{self, Changed, Question},
     held::HeldCapture,
     history::HistoryController,
     job::{Job, JobResult, UploadProgress, WorkerEnd},
@@ -34,8 +38,9 @@ use super::{
     region::{RegionRequest, Withdrawal},
     settings,
     state::{
-        Abilities, HistoryLoad, HistoryState, Latest, Notice, NoticeArea, Page, SettingsSection,
-        ShortcutSlot, Status, UiState, UpdateState, Wait, Warning, WindowPresence, Work,
+        Abilities, Failure, HistoryLoad, HistoryState, Latest, Notice, NoticeArea, Page,
+        SettingsSection, ShortcutSlot, Status, UiState, UpdateState, Wait, Warning, WindowPresence,
+        Work,
     },
     thumbnails::Thumbnailer,
     told::Teller,
@@ -60,8 +65,12 @@ pub(crate) enum DesktopEvent {
     TrayClick(TrayClick),
     /// What has become of the tray icon.
     Tray(TrayIcon),
-    /// `ShareR` was started once more, or started with something to do.
+    /// `ShareR` was started with something to do.
+    Started(Task),
+    /// `ShareR` was started once more.
     Asked(Request),
+    /// These recordings were finished, but the last session has ended before they were saved.
+    LeftBehind(Vec<UploadPayload>),
     Job(JobResult),
     Update(UpdateCheck),
     /// The system has opened something, or could not.
@@ -124,6 +133,20 @@ pub(super) enum WindowReason {
     Asked,
     /// Nothing else leads back to `ShareR`. Nobody has asked for it, so it spoils no recording.
     WayBack,
+    /// It did not open. Another attempt to start may open it, but would cut off what is running.
+    AnotherStart,
+}
+
+/// Whether another start of `ShareR` may open a window that this one cannot open.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum Restart {
+    /// It would draw in the same way, or there is nothing wrong with this one.
+    #[default]
+    Useless,
+    /// It would draw in software. Only Linux has a driver for that.
+    Possible,
+    /// It is about to replace this program, and does the rest.
+    Decided,
 }
 
 /// What waits for the end of the running work.
@@ -136,10 +159,19 @@ pub(super) struct Pending {
     pub recorded: Option<Duration>,
     /// The running job is another attempt with a held capture. The next one may follow.
     pub retries_held: bool,
+    /// The recordings of the last session have not had their first attempt in this one.
+    ///
+    /// So it is with recordings that were put off because the user wanted to quit.
+    pub left_behind: bool,
     /// The window goes away for the first time, and nobody has said yet what stays.
     pub introduction: bool,
     /// The number of the failure that the user has seen without the window.
     pub told_failure: Option<u64>,
+    /// What a start of `ShareR` has asked for, as long as it has not happened.
+    pub owed: Option<Task>,
+    pub restart: Restart,
+    /// No window opened, so the held captures are tried again. This is how many there were.
+    pub saved_unseen: Option<usize>,
 }
 
 /// Long-lived resources handed to the controller at startup.
@@ -177,9 +209,15 @@ pub(crate) struct Desktop {
     pub(super) held: Vec<HeldCapture>,
     /// The host for the capture of the running job, unless that stays on this computer.
     pub(super) capture_host: Option<UploadTarget>,
+    /// What had failed when recordings of the last session took their turn.
+    ///
+    /// It is newer than they are, so it is told again after them.
+    pub(super) interrupted: Option<Failure>,
     pub(super) copying: Option<Copying>,
     /// What still waits for a drive, the oldest first.
     pub(super) questions: Vec<Question>,
+    /// The answer to the last look at the files on screen, unless it has come.
+    pub(super) glance: Option<Receiver<Changed>>,
     /// How long the interface itself waits for a drive. Tests have more of it.
     pub(super) patience: Duration,
     /// Set as soon as a shortcut has ended the current region selection.
@@ -262,8 +300,10 @@ impl Desktop {
             recording_stop: None,
             held: Vec::new(),
             capture_host: None,
+            interrupted: None,
             copying: None,
             questions: Vec::new(),
+            glance: None,
             patience: disk::PATIENCE,
             withdrawal: None,
             history,
@@ -433,6 +473,15 @@ impl Desktop {
 
     /// React to something that happened outside the interface.
     pub(crate) fn handle(&mut self, event: DesktopEvent, now: Instant) {
+        // Whoever asks for something else no longer waits for what a start was about.
+        // Another start that only asks for the window comes on top of it.
+        if matches!(
+            event,
+            DesktopEvent::Hotkey(_) | DesktopEvent::TrayMenu(_) | DesktopEvent::TrayClick(_)
+        ) {
+            self.pending.owed = None;
+        }
+
         match event {
             DesktopEvent::Hotkey(id) => {
                 if let Some(slot) = self.hotkeys.as_ref().and_then(|keys| keys.action(id)) {
@@ -452,9 +501,17 @@ impl Desktop {
 
             DesktopEvent::Tray(icon) => self.tray_changed(icon),
 
+            DesktopEvent::Started(task) | DesktopEvent::Asked(Request::Start(task)) => {
+                self.pending.owed = Some(task);
+
+                if self.pending.restart != Restart::Decided {
+                    self.run(task.into());
+                }
+            }
+
             DesktopEvent::Asked(Request::Show) => self.bring_up_window(),
 
-            DesktopEvent::Asked(Request::Start(task)) => self.run(task.into()),
+            DesktopEvent::LeftBehind(recordings) => self.take_up(recordings),
 
             DesktopEvent::Job(result) => self.receive_job_result(result),
 
@@ -477,7 +534,7 @@ impl Desktop {
         }
 
         let progressed = self.update_upload_progress(now);
-        let listed = self.poll_history();
+        let listed = self.hear_glance() | self.poll_history();
         let decoded = self.refresh_preview() | self.poll_thumbnails();
         let answered = self.poll_copying() | self.hear_drives();
 
@@ -491,6 +548,7 @@ impl Desktop {
                 self.state.work,
                 Work::ReadingClipboard | Work::Saving | Work::Encoding | Work::Uploading(_)
             )
+            || self.is_glancing()
             || self.history_is_pending()
             || self.preview_is_pending()
             || self.thumbnails_are_pending()
@@ -527,6 +585,8 @@ impl Desktop {
 
         // Meanwhile windows were moved, or a display was connected.
         self.look_at_desktop();
+        // A capture was cropped or painted over, and that is what an upload would send.
+        self.glance_at_files();
     }
 
     /// A display came or went, or has another size now. Remote Desktop does that, for example.
@@ -580,17 +640,45 @@ impl Desktop {
     /// With a tray icon captures still work, and the next click tries again.
     /// Without one nobody could ever reach the application.
     /// A window that has never opened will not do so later either.
+    /// Held captures would end with the application, so it goes on until they are saved.
     pub(crate) fn window_failed(&mut self, error: anyhow::Error) {
         let has_icon = self.state.tray_available;
         let is_busy = self.state.work.is_busy();
+
+        // It was read for the window that did not come.
+        self.suspend_history();
+
+        if self.pending.restart == Restart::Possible {
+            let nothing_is_lost = self.held.iter().all(HeldCapture::can_wait);
+
+            // The next attempt does everything again that has not happened by now.
+            if nothing_is_lost && (!is_busy || self.is_picturing()) {
+                self.pending.restart = Restart::Decided;
+
+                return self.request(Effect::Abort(error));
+            }
+
+            // Older captures are soon saved, so nobody has to read that the window comes later.
+            let saves_older = self.pending.retries_held || self.pending.left_behind;
+
+            if is_busy && (!has_icon || saves_older) {
+                self.pending.window = Some(WindowReason::AnotherStart);
+
+                return;
+            }
+        }
 
         if is_busy && !has_icon {
             self.pending.quit = Some(Quitting::Anyway);
         }
 
-        // It was read for the window that did not come.
-        self.suspend_history();
-        self.request(if is_busy || (has_icon && self.has_opened) {
+        if !is_busy && self.save_held_unseen() {
+            return;
+        }
+
+        let goes_on = is_busy || !self.held.is_empty() || (has_icon && self.has_opened);
+
+        self.request(if goes_on {
             Effect::Report(error)
         } else {
             Effect::Abort(error)
@@ -611,8 +699,9 @@ impl Desktop {
         // Without the field that listens, nothing would ever register the shortcuts again.
         self.finish_shortcut_recording();
         self.state.window = WindowPresence::Closed;
-        self.state.confirmation = None;
-        self.close_finished_encoder_setup();
+        let was_asked = self.state.confirmation.take().is_some();
+        let was_set_up = self.close_finished_encoder_setup();
+
         self.state.notice = None;
         self.state.page = Page::Capture;
         self.suspend_history();
@@ -622,6 +711,11 @@ impl Desktop {
 
         if !self.state.work.is_busy() {
             self.show_latest_outcome();
+        }
+
+        // They have waited for an answer, and nobody gives one any more.
+        if was_asked || was_set_up {
+            self.turn_to_left_behind();
         }
 
         self.introduce_tray();
@@ -723,6 +817,7 @@ impl Desktop {
         let is_clear = match self.pending.window {
             Some(WindowReason::Asked) => true,
             Some(WindowReason::WayBack) => self.is_unreachable() && !is_filming,
+            Some(WindowReason::AnotherStart) => !self.state.work.is_busy(),
             None => false,
         };
 
@@ -752,6 +847,8 @@ impl Desktop {
 
         self.state.window = presence;
         self.has_opened = true;
+        self.pending.restart = Restart::Useless;
+        self.pending.saved_unseen = None;
         self.needs_no_way_back();
 
         if self.state.page != Page::Capture {

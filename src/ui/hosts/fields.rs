@@ -4,7 +4,8 @@
 //! A header that the controller has emptied therefore disappears here as well.
 
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, Subscription, Window,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable as _, Subscription,
+    Window,
     component::{
         Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -52,9 +53,15 @@ type Whereabouts = (Page, SettingsSection, WizardStep, Option<UploaderKind>);
 struct Slot {
     field: HostField,
     input: Entity<InputState>,
+    /// The button that reveals a secret.
+    reveal: FocusHandle,
     /// Somebody has left the field, or was led to it. Only then a mistake is pointed out.
     is_checked: bool,
-    _subscription: Subscription,
+    /// Whether it is a password field. That never changes while it or its button has the focus.
+    ///
+    /// The focus would get lost together with the button.
+    is_hidden: bool,
+    _subscriptions: [Subscription; 2],
 }
 
 impl HostFields {
@@ -66,25 +73,30 @@ impl HostFields {
         cx: &mut Context<Self>,
     ) -> Self {
         let slots = HostField::ALL.map(|field| {
-            let value = draft.connection(desktop.read(cx)).shown(field).to_owned();
+            let connection = draft.connection(desktop.read(cx));
+            let value = connection.shown(field).to_owned();
+            let is_secret = connection.is_secret(field);
             let input = cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(field.placeholder())
                     .default_value(value)
-                    .masked(field.is_secret())
+                    .masked(is_secret)
             });
+
+            let reveal = cx.focus_handle();
 
             Slot {
                 field,
-                _subscription: cx.subscribe_in(
-                    &input,
-                    window,
-                    move |fields, input, event, window, cx| {
+                _subscriptions: [
+                    cx.subscribe_in(&input, window, move |fields, input, event, window, cx| {
                         fields.answer(field, input, event, window, cx);
-                    },
-                ),
+                    }),
+                    cx.on_blur(&reveal, window, Self::follow),
+                ],
                 input,
+                reveal,
                 is_checked: false,
+                is_hidden: is_secret,
             }
         });
 
@@ -110,7 +122,7 @@ impl HostFields {
             .problem()
             .filter(|problem| problem.field == Some(field) && slot.is_checked)
             .map(|problem| problem.words);
-        let reveal = field.is_secret().then(|| reveal_button(slot, cx));
+        let reveal = slot.is_hidden.then(|| reveal_button(slot, cx));
 
         Field::text(field.label(), &slot.input, |input| {
             let input = input.id(field.id());
@@ -215,26 +227,32 @@ impl HostFields {
             let connection = self.draft.connection(self.desktop.read(cx));
             let value = connection.shown(slot.field);
             let input = slot.input.read(cx);
+            let has_focus =
+                input.focus_handle(cx).is_focused(window) || slot.reveal.is_focused(window);
             // Whoever has just emptied the name is about to type another one.
-            let is_typed = connection.value(slot.field) == input.value().as_ref()
-                && input.focus_handle(cx).is_focused(window);
-
+            let is_typed = has_focus && connection.value(slot.field) == input.value().as_ref();
             // Setting the same value again would move the cursor to the end.
-            if !is_typed && input.value() != value {
-                let value = value.to_owned();
+            let news = (!is_typed && input.value() != value).then(|| value.to_owned());
+            let is_new = has_moved || news.is_some();
+            let is_secret = if is_typed && !has_moved {
+                slot.is_hidden
+            } else {
+                connection.is_secret(slot.field)
+            };
 
-                has_changed = true;
-                slot.is_checked = false;
+            if let Some(value) = news {
                 slot.input
                     .update(cx, |input, cx| input.set_value(value, window, cx));
             }
 
-            if has_moved {
-                slot.is_checked = false;
-                slot.input.update(cx, |input, cx| {
-                    input.set_masked(slot.field.is_secret(), window, cx);
-                });
+            if is_new || is_secret != slot.is_hidden {
+                has_changed = true;
+                slot.is_hidden = is_secret;
+                slot.input
+                    .update(cx, |input, cx| input.set_masked(is_secret, window, cx));
             }
+
+            slot.is_checked &= !is_new;
         }
 
         // The controller also reports what has nothing to do with hosts, such as progress.
@@ -268,6 +286,7 @@ fn reveal_button(slot: &Slot, cx: &App) -> Button {
     let label = format!("{label} {}", slot.field.label());
 
     Button::new("reveal")
+        .track_focus(&slot.reveal)
         .ghost()
         .small()
         .icon(icon(name))

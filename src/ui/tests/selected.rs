@@ -234,6 +234,58 @@ fn a_capture_from_the_strip_waits_for_the_running_upload(cx: &mut TestAppContext
     assert!(!app.offers(("small-recent", 2_u64)));
 }
 
+/// Whoever is about to open the link or to cancel presses the key a moment too late.
+#[gpui_kit::test]
+fn no_button_becomes_an_upload_while_it_has_the_focus(cx: &mut TestAppContext) {
+    let mut app = TestApp::open(cx);
+
+    app.show_uploaded_capture();
+    app.tab_to("open-link");
+    app.change(|desktop| desktop.state.latest.receipt.link_ends_at = Some(1));
+    app.press("enter");
+    assert!(!has_job(&app), "the link has ended");
+    assert!(app.focused_name().unwrap().starts_with("Link expired on "));
+
+    app.press("tab");
+    assert!(app.is_focused("upload-result"));
+
+    app.change(|desktop| {
+        desktop.state.latest.is_source = true;
+        desktop.state.work = Work::Uploading(UploadWork::default());
+    });
+    assert!(app.is_focused("cancel-upload"));
+    app.fail_with(Failure::new(FailureStage::Upload, "no answer"));
+    app.press("enter");
+    assert!(!has_job(&app), "the upload has failed");
+    assert_eq!(app.focused_name().as_deref(), Some("Upload failed"));
+
+    app.press("tab");
+    app.press("enter");
+    assert!(has_job(&app));
+}
+
+/// Enter would publish a capture that nobody has looked at yet.
+#[gpui_kit::test]
+fn another_result_never_takes_over_the_focus_of_an_upload(cx: &mut TestAppContext) {
+    let mut app = TestApp::open(cx);
+
+    app.show_saved_capture();
+    app.tab_to("upload-result");
+
+    let newer = app.test.file("newer.png");
+
+    app.change(|desktop| desktop.state.latest.receipt.local_path = newer.display().to_string());
+    assert!(app.offers("upload-result"));
+    assert!(app.is_focused("result-public"));
+    app.press("enter");
+    assert!(!has_job(&app));
+
+    // The decision is one key away.
+    app.press("tab");
+    app.press("enter");
+    assert!(has_job(&app));
+}
+
 #[gpui_kit::test]
 fn a_refused_action_is_told_as_a_sentence(cx: &mut TestAppContext) {
     let mut app = TestApp::open(cx);

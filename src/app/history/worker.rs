@@ -19,7 +19,7 @@ use sharer::{
 };
 
 use super::{
-    super::picture_file::{self, Head},
+    super::picture_file::{self, Head, Stamp},
     PAGE_SIZE, RECENT_ENTRIES, page_count,
 };
 
@@ -53,6 +53,8 @@ pub(crate) struct HistoryPage {
     pub files: BTreeMap<i64, LocalFile>,
     /// Size and format of the pictures among these records.
     pub heads: BTreeMap<i64, Head>,
+    /// What tells these files from those that take their place later.
+    pub stamps: BTreeMap<i64, Stamp>,
 }
 
 pub(crate) struct HistoryLoader {
@@ -332,6 +334,7 @@ fn load_page(
     let recent = storage.history_page(0, RECENT_ENTRIES)?;
     let mut files = BTreeMap::new();
     let mut heads = BTreeMap::new();
+    let mut stamps = BTreeMap::new();
 
     for entry in entries.iter().chain(&recent) {
         // The file can be on another computer, where every look takes its time.
@@ -344,6 +347,12 @@ fn load_page(
         }
 
         let path = Path::new(&entry.local_path);
+
+        // It comes first, so a file that changes just now looks changed the next time.
+        if let Some(stamp) = Stamp::of(path) {
+            stamps.insert(entry.id, stamp);
+        }
+
         let file = look_for_local_file(path);
 
         files.insert(entry.id, file);
@@ -365,6 +374,7 @@ fn load_page(
         recent,
         files,
         heads,
+        stamps,
     }))
 }
 

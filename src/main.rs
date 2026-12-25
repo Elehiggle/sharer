@@ -158,14 +158,24 @@ fn run_headless(cli: &Cli, output: &mut impl std::io::Write) -> Result<()> {
         return write_history(cli, &storage, output);
     }
 
-    let mut config = AppConfig::load(&storage)?;
-
     if let Some(initializer) = &cli.init {
-        let target = initialized_upload_target(initializer, cli, &config)?;
+        let config = AppConfig::update(&storage, |config| {
+            let target = initialized_upload_target(initializer, cli, config)?;
 
-        apply_upload_target(&mut config, target);
-        config.behavior.onboarding_complete = true;
-        config.save(&storage)?;
+            apply_upload_target(config, target);
+
+            // This takes the place of the first setup, which nobody has answered yet.
+            // Only its answers may upload every capture that the desktop app takes.
+            if !config.behavior.onboarding_complete {
+                config.behavior.onboarding_complete = true;
+                config.behavior.auto_upload_captures = false;
+                config.behavior.save_captures = true;
+            }
+
+            Ok(())
+        })
+        .context("failed to configure the uploader")?;
+
         writeln!(
             output,
             "Uploader configured: {}",
@@ -176,6 +186,7 @@ fn run_headless(cli: &Cli, output: &mut impl std::io::Write) -> Result<()> {
         return Ok(());
     }
 
+    let config = AppConfig::load(&storage)?;
     let target = upload_target_for_command(cli, &config)
         .context("configure an uploader with `ShareR --init PROVIDER_OR_URL` or use Settings")?;
 

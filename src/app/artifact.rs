@@ -266,7 +266,6 @@ impl Desktop {
                 .context("it has no name")?
                 .to_string_lossy()
                 .into_owned(),
-            // The size of the capture, which another file in its place does not have.
             receipt.size_bytes,
             path,
         )))
@@ -430,6 +429,8 @@ impl Desktop {
 
                 self.send_upload(source, options);
                 self.state.latest.is_source = self.state.work.is_uploading();
+                // The user has to see what is on its way, whatever was shown until now.
+                self.glance_at_files();
             }
 
             Err(error) => {

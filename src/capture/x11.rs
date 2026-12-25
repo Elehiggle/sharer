@@ -16,7 +16,7 @@ use x11rb::{
     rust_connection::RustConnection,
 };
 
-use super::{DesktopBounds, DesktopRegion, DisplayLayout, Pointer, ScreenInUse, intersect_bounds};
+use super::{ChosenRegion, DesktopBounds, DesktopRegion, DisplayLayout, Pointer, ScreenInUse};
 
 /// A connection to the X server of this session.
 #[derive(Debug)]
@@ -77,19 +77,12 @@ impl Desktop {
             .context("the display is no longer connected")
     }
 
-    /// Whether a rectangle lies on one display.
-    pub(super) fn has_on_one_display(&self, region: DesktopRegion) -> Result<bool> {
-        let region = DesktopBounds {
-            x: region.x,
-            y: region.y,
-            width: region.width,
-            height: region.height,
-        };
-
+    /// Whether the display on which a region was chosen is still the same.
+    pub(super) fn still_has(&self, chosen: &ChosenRegion) -> Result<bool> {
         Ok(self
             .monitors()?
             .into_iter()
-            .any(|monitor| intersect_bounds(monitor.bounds, region) == Some(region)))
+            .any(|monitor| chosen.is_on(monitor.bounds)))
     }
 
     /// All displays with their places. An X server counts in pixels.

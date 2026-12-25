@@ -13,12 +13,13 @@ use super::{
     desktop::{Desktop, Effect},
     history::FILE_GONE,
     job::{FailureStage, JobResult, ProcessedUpload},
+    quitting::Quitting,
     state::{
         Copied, Failure, JobFile, Latest, NoticeArea, Page, Receipt, Status, StatusKind, Tone,
         UploadWork, Work, append_sentence,
     },
 };
-use crate::ui::words::short_folder;
+use crate::{cli::Task, ui::words::short_folder};
 
 /// Added to the outcome of a result whose file was deleted afterwards.
 pub(crate) const LOCAL_FILE_GONE: &str = FILE_GONE;
@@ -44,6 +45,11 @@ impl Desktop {
     }
 
     pub(super) fn receive_job_result(&mut self, result: JobResult) {
+        // Every other action is over before its job begins, and the job can be about an older one.
+        self.pending
+            .owed
+            .take_if(|task| *task == Task::Clipboard && !result.is_undecided());
+
         match result {
             JobResult::CaptureComplete { restore_window } => {
                 self.recording_stop = None;
@@ -79,6 +85,7 @@ impl Desktop {
                     return;
                 }
 
+                self.tell_interrupted();
                 self.work_settled();
 
                 if !was_quitting {
@@ -96,8 +103,13 @@ impl Desktop {
                 self.ask_about_text(text);
             }
 
+            JobResult::Error { failure, .. } if failure.stage == FailureStage::CaptureCanceled => {
+                self.recording_canceled(failure.stage.status());
+            }
+
             JobResult::Error { failure, payload } => {
                 self.pending.retries_held = false;
+                self.interrupted = None;
 
                 let is_question = failure.stage == FailureStage::Metadata;
                 let reason = failure.reason.clone();
@@ -220,6 +232,21 @@ impl Desktop {
         }
     }
 
+    /// Nobody will see anything of the recording, because it was stopped before its first frame.
+    fn recording_canceled(&mut self, headline: &'static str) {
+        self.abandon_landing();
+        self.recording_stop = None;
+        self.state.work = Work::Idle;
+        self.capture_canceled(headline);
+
+        // There is nothing to look at, so nothing keeps somebody who wants to quit.
+        if let Some(quitting) = &mut self.pending.quit {
+            *quitting = Quitting::Anyway;
+        }
+
+        self.work_settled();
+    }
+
     fn copy_upload_progress(&mut self, now: Instant) {
         if self.progress.is_active() {
             self.start_sending();
@@ -314,11 +341,27 @@ impl Desktop {
             .latest
             .playtime
             .filter(|_| is_same_file));
+        let file_bytes = self.state.latest.file_bytes.filter(|_| is_same_file);
 
         self.clear_receipt();
         self.state.notice = answer;
-        self.state.latest = Latest { playtime, ..latest };
+        self.state.latest = Latest {
+            playtime,
+            file_bytes,
+            ..latest
+        };
         self.settle_landing(landing, is_same_file);
+    }
+
+    /// The recordings of the last session are saved, and what has failed before is newer.
+    ///
+    /// Whoever wants to quit has asked for that after the failure, so it keeps nobody here.
+    fn tell_interrupted(&mut self) {
+        if let Some(failure) = self.interrupted.take()
+            && self.pending.quit.is_none()
+        {
+            self.apply_failure(failure);
+        }
     }
 
     fn apply_failure(&mut self, failure: Failure) {

@@ -14,7 +14,7 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use sharer::{
-    capture::{DesktopRegion, RegionPixels},
+    capture::{Canceled, ChosenRegion, RegionPixels},
     clipboard::{self, ImageSource},
     config::{CaptureNamingConfig, CaptureResolution, RecordingFormat},
     history::HistoryEntry,
@@ -48,7 +48,8 @@ pub(crate) enum JobSource {
     ExistingLocal(HistoryEntry),
     /// The file of a record. The link goes into it, unless it has a link that has ended.
     ///
-    /// Such a record stays as it is, because of its deletion link. A new link is a new record.
+    /// Such a record stays as it is, because of its deletion link.
+    /// A new link is a new record, and so is an upload that the host has not answered.
     History(HistoryEntry),
     Clipboard,
     /// What the user wants to upload just as it is.
@@ -74,7 +75,7 @@ pub(crate) enum JobSource {
         save_directory: Option<PathBuf>,
     },
     Recording {
-        region: DesktopRegion,
+        region: ChosenRegion,
         stop: Receiver<()>,
         filename_stem: String,
         frames_per_second: u32,
@@ -163,7 +164,7 @@ impl Job {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct UploadOptions {
     pub uploader: UploadTarget,
     pub lifetime_seconds: u32,
@@ -194,11 +195,29 @@ pub(crate) enum JobResult {
     },
 }
 
+impl JobResult {
+    /// Whether nothing has come of the job so far.
+    pub(super) const fn is_undecided(&self) -> bool {
+        match self {
+            Self::CaptureComplete { .. } => true,
+
+            // The user has to answer a question first.
+            Self::Error { failure, .. } => {
+                matches!(failure.stage, FailureStage::Metadata | FailureStage::Unseen)
+            }
+
+            Self::FileReady { .. } | Self::Success(_) => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FailureStage {
     /// The system does not let `ShareR` see the screen.
     Access,
     Capture,
+    /// A recording was stopped before it had a single frame.
+    CaptureCanceled,
     Save,
     Settings,
     /// There was nothing to upload, or it could not be read.
@@ -222,6 +241,7 @@ impl FailureStage {
         match self {
             Self::Access => "No access to the screen",
             Self::Capture => "Capture failed",
+            Self::CaptureCanceled => "Recording canceled",
             Self::Save => "Save failed",
             Self::Settings => "Settings incomplete",
             Self::Metadata | Self::Unseen => "Not uploaded",
@@ -234,7 +254,7 @@ impl FailureStage {
 
     pub(crate) const fn tone(self) -> Tone {
         match self {
-            Self::UploadCancelled | Self::Unseen => Tone::Neutral,
+            Self::CaptureCanceled | Self::UploadCancelled | Self::Unseen => Tone::Neutral,
             // The file may be public, and nobody knows. Or it waits for a decision.
             Self::UploadUnanswered | Self::Metadata => Tone::Caution,
             Self::Access
@@ -634,6 +654,10 @@ where
         Ok(receipt) => {
             let is_unwanted = cancellation.is_cancelled();
 
+            if let Some(capture) = only_copy {
+                capture.discard();
+            }
+
             Ok(ProcessedUpload {
                 was_unwanted: is_unwanted,
                 ..stored.published(
@@ -819,9 +843,14 @@ impl Stored {
         persist_history: PersistHistory<'_>,
     ) -> std::result::Result<ProcessedUpload, JobFailure> {
         let is_unanswered = failure.failure.stage == FailureStage::UploadUnanswered;
-        let (entry, history_warning) = if let Some(original) = self.record.take() {
+        // The host may have the file once more. A record with an ended link keeps its links and
+        // cannot tell that, so it stays as it is, and a new one tells it.
+        let original = self
+            .record
+            .take_if(|record| !is_unanswered || record.link.is_empty());
+        let (entry, history_warning) = if let Some(original) = original {
             let mut entry = original.clone();
-            let history_warning = if is_unanswered && entry.link.is_empty() {
+            let history_warning = if is_unanswered {
                 entry.mark_unanswered();
                 persist_history(&mut entry, Some(&original))
             } else {
@@ -979,6 +1008,15 @@ const fn job_source_stage(source: &JobSource) -> FailureStage {
     }
 }
 
+/// Nothing has gone wrong if somebody has decided against the capture.
+fn preparation_failure_stage(error: &anyhow::Error, otherwise: FailureStage) -> FailureStage {
+    if error.is::<Canceled>() {
+        FailureStage::CaptureCanceled
+    } else {
+        otherwise
+    }
+}
+
 struct PreparedSource {
     payload: UploadPayload,
     save_directory: Option<PathBuf>,
@@ -1039,15 +1077,13 @@ fn prepare_upload_source(
                 | JobSource::History(_)
                 | JobSource::Clipboard
         );
-    let captured_bytes = match &source {
-        JobSource::ExistingLocal(entry) | JobSource::History(entry) => Some(entry.size_bytes),
-        _ => None,
-    };
+    let is_captured = matches!(&source, JobSource::ExistingLocal(_) | JobSource::History(_));
     let is_copied = matches!(&source, JobSource::Clipboard);
     let prepared = prepare_job_source(source);
 
     capture_complete();
-    let mut prepared = prepared.map_err(|error| JobFailure::new(&error, stage))?;
+    let mut prepared = prepared
+        .map_err(|error| JobFailure::new(&error, preparation_failure_stage(&error, stage)))?;
 
     if is_copied && prepared.payload.text().is_some() {
         return Err(JobFailure::from(Failure::new(FailureStage::Unseen, UNSEEN))
@@ -1058,17 +1094,11 @@ fn prepare_upload_source(
         match prepared.payload.remove_exif() {
             Ok(()) => {}
 
-            // `ShareR` has recorded it, and does not write down anything about the user.
-            // Another file can have taken its place, but hardly one of the same kind and size.
-            Err(error)
-                if captured_bytes == Some(prepared.payload.len())
-                    && matches!(error.downcast_ref(), Some(MetadataStays::Format("MP4"))) => {}
-
             Err(error) if error.is::<MetadataStays>() => {
                 let mut failure = JobFailure::new(&error, FailureStage::Metadata);
 
-                // Other captures need no decision, so the format alone would explain nothing.
-                if captured_bytes.is_some() {
+                // Captures need no decision, so the format alone would explain nothing.
+                if is_captured {
                     failure.failure.reason = format!("{CHANGED}. {}", failure.failure.reason);
                 }
 
@@ -1089,7 +1119,7 @@ fn prepare_job_source(source: JobSource) -> Result<PreparedSource> {
 
         JobSource::ExistingLocal(entry) => {
             let path = PathBuf::from(entry.local_path);
-            let mut prepared = PreparedSource::new(UploadPayload::from_path(&path)?);
+            let mut prepared = PreparedSource::new(UploadPayload::from_capture(&path)?);
 
             prepared.retained_local_path = Some(path);
 
@@ -1098,7 +1128,7 @@ fn prepare_job_source(source: JobSource) -> Result<PreparedSource> {
 
         JobSource::History(entry) => {
             anyhow::ensure!(is_without_link(&entry), "it already has a public link");
-            let payload = UploadPayload::from_path(Path::new(&entry.local_path))?;
+            let payload = UploadPayload::from_capture(Path::new(&entry.local_path))?;
 
             Ok(PreparedSource {
                 history_entry: Some(entry),
@@ -1155,7 +1185,7 @@ fn prepare_job_source(source: JobSource) -> Result<PreparedSource> {
             sharer::validate_recording_gib(max_gib)?;
 
             let recorded = crate::recording::capture_region(
-                region,
+                &region,
                 &stop,
                 &filename_stem,
                 crate::recording::RecordingSettings {
@@ -1247,9 +1277,9 @@ mod tests {
         }
     }
 
-    fn region() -> DesktopRegion {
+    fn region() -> ChosenRegion {
         CapturedScreen::from_preview(RgbaImage::new(8, 8), (0, 0))
-            .desktop_region(NormalizedRegion::new([0., 0., 1., 1.]))
+            .chosen_region(NormalizedRegion::new([0., 0., 1., 1.]))
             .unwrap()
     }
 
@@ -1286,6 +1316,22 @@ mod tests {
             ));
             assert!(reports.is_empty());
             assert!(!progress.is_active());
+        }
+    }
+
+    #[test]
+    fn a_recording_that_was_canceled_has_not_failed() {
+        for (error, stage) in [
+            (Canceled.into(), FailureStage::CaptureCanceled),
+            (
+                anyhow::anyhow!("the display is gone"),
+                FailureStage::Capture,
+            ),
+        ] {
+            assert_eq!(
+                preparation_failure_stage(&error, FailureStage::Capture),
+                stage
+            );
         }
     }
 

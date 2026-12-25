@@ -6,12 +6,18 @@ use sharer::{
     upload::{UploadCancellation, UploadPayload, UploaderKind},
 };
 
-use crate::app::{
-    desktop::{DesktopEvent, Effect},
-    job::{FailureStage, JobResult, JobSource, ProcessedUpload},
-    result::SAVED,
-    state::{Failure, Work},
-    tests::support::{Fixture, UNSAVED, custom_upload, prepared_capture, processed},
+use crate::{
+    app::{
+        desktop::{DesktopEvent, Effect, Restart},
+        ffmpeg_setup::EncoderEvent,
+        job::{FailureStage, JobResult, JobSource, ProcessedUpload},
+        region::RegionRequest,
+        result::SAVED,
+        state::{EncoderPhase, Failure, WindowPresence, Work},
+        tests::support::{Fixture, UNSAVED, custom_upload, prepared_capture, processed},
+    },
+    cli::Task,
+    single_instance::Request,
 };
 
 const NONE: [&str; 0] = [];
@@ -327,6 +333,314 @@ fn quitting_waits_for_every_capture_that_is_tried_again() {
     assert!(matches!(fixture.effects()[..], [Effect::Quit]));
 }
 
+fn fail_window(fixture: &mut Fixture) -> Vec<Effect> {
+    fixture
+        .desktop
+        .window_failed(anyhow::anyhow!("no graphics adapter"));
+
+    fixture.effects()
+}
+
+/// Nothing on the screen can ask what to do with it.
+#[test]
+fn a_window_that_never_opens_ends_nothing_before_every_capture_is_saved() {
+    for (has_icon, restart) in [
+        (true, Restart::Possible),
+        (true, Restart::Useless),
+        (false, Restart::Possible),
+        (false, Restart::Useless),
+    ] {
+        let names = ["first.png", "second.png"];
+        let mut fixture = with_held_captures(&names);
+
+        fixture.desktop.state.tray_available = has_icon;
+        fixture.desktop.pending.restart = restart;
+
+        // The drive is still full. The next attempt waits until somebody asks for the window.
+        assert!(fail_window(&mut fixture).is_empty());
+        assert_eq!(sent(&fixture).filename, "first.png");
+        refuse(&mut fixture, "first.png");
+        fixture.effects();
+        assert!(matches!(fail_window(&mut fixture)[..], [Effect::Report(_)]));
+        assert!(fixture.jobs.try_recv().is_err());
+        assert_eq!(held(&fixture), ["second.png", "first.png"]);
+
+        fixture
+            .desktop
+            .handle(DesktopEvent::Asked(Request::Show), Instant::now());
+        assert!(matches!(fixture.effects()[..], [Effect::ShowWindow]));
+        assert!(fail_window(&mut fixture).is_empty());
+
+        for name in ["second.png", "first.png"] {
+            assert_eq!(sent(&fixture).filename, name);
+            fixture.finish_job(processed(HistoryEntry::default()));
+        }
+
+        assert_eq!(held(&fixture), NONE);
+        assert!(matches!(fixture.effects()[..], [Effect::ShowWindow]));
+        assert!(matches!(fail_window(&mut fixture)[..], [Effect::Abort(_)]));
+    }
+}
+
+#[test]
+fn quitting_without_a_window_saves_the_capture_instead_of_asking() {
+    let mut fixture = with_held_capture();
+
+    fixture.desktop.quit_requested();
+    assert!(matches!(fixture.effects()[..], [Effect::ShowWindow]));
+    assert!(fail_window(&mut fixture).is_empty());
+    assert_eq!(asked(&fixture), None);
+    assert_eq!(sent(&fixture).filename, "capture.png");
+    fixture.finish_job(processed(HistoryEntry::default()));
+    assert!(matches!(fixture.effects()[..], [Effect::Quit]));
+}
+
+/// Recordings in the profile that the last session had no time to save.
+fn left_behind(fixture: &Fixture) -> [PathBuf; 2] {
+    ["a", "b"].map(|name| {
+        let path = fixture
+            .directory
+            .path()
+            .join(format!("{name}.recording.webp"));
+
+        std::fs::write(&path, name).unwrap();
+        path
+    })
+}
+
+fn take_up(fixture: &mut Fixture, recordings: &[PathBuf]) {
+    let recordings = recordings
+        .iter()
+        .map(|path| UploadPayload::from_recording(path, "recording.webp".to_owned()).unwrap())
+        .collect();
+
+    fixture
+        .desktop
+        .handle(DesktopEvent::LeftBehind(recordings), Instant::now());
+}
+
+#[test]
+fn recordings_that_the_last_session_has_left_behind_are_saved_but_not_uploaded() {
+    let mut fixture = Fixture::with_config(use_host);
+    let recordings = left_behind(&fixture);
+
+    take_up(&mut fixture, &recordings);
+
+    for _ in 0..2 {
+        assert!(matches!(destination(&fixture), (None, Some(_))));
+        fixture.finish_job(processed(HistoryEntry::default()));
+    }
+
+    assert_eq!(held(&fixture), NONE);
+    assert_eq!(fixture.desktop.state.status.headline, SAVED);
+    assert!(fixture.jobs.try_recv().is_err());
+}
+
+#[test]
+fn what_the_app_was_started_for_comes_before_the_recordings_of_the_last_session() {
+    let mut fixture = Fixture::with_config(use_host);
+    let recordings = left_behind(&fixture);
+
+    send_to_host(&mut fixture);
+    take_up(&mut fixture, &recordings[..1]);
+    assert!(fixture.jobs.try_recv().is_err());
+
+    fixture.finish_job(processed(HistoryEntry::default()));
+    assert_eq!(sent(&fixture).filename, "recording.webp");
+}
+
+/// The first window comes while they are saved, or after no folder has taken them.
+#[test]
+fn recordings_of_the_last_session_do_not_keep_another_start_from_opening_the_window() {
+    for has_icon in [true, false] {
+        for is_saved in [true, false] {
+            let mut fixture = Fixture::with_config(use_host);
+            let recordings = left_behind(&fixture);
+
+            fixture.desktop.pending.restart = Restart::Possible;
+            fixture.desktop.state.tray_available = has_icon;
+            take_up(&mut fixture, &recordings[..1]);
+            assert!(fail_window(&mut fixture).is_empty());
+
+            let recording = sent(&fixture);
+
+            if is_saved {
+                fixture.finish_job(processed(HistoryEntry::default()));
+            } else {
+                fixture.desktop.handle(
+                    DesktopEvent::Job(JobResult::Error {
+                        failure: Failure::new(FailureStage::Save, "This drive is full"),
+                        payload: Some(Box::new(recording)),
+                    }),
+                    Instant::now(),
+                );
+            }
+
+            assert!(
+                fixture
+                    .effects()
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::ShowWindow))
+            );
+            assert!(matches!(fail_window(&mut fixture)[..], [Effect::Abort(_)]));
+            assert_eq!(held(&fixture).is_empty(), is_saved);
+        }
+    }
+}
+
+/// `ShareR` was started for a region, and has found recordings of the last session.
+fn select_with_left_behind(fixture: &mut Fixture, recordings: &[PathBuf]) -> Box<RegionRequest> {
+    fixture
+        .desktop
+        .handle(DesktopEvent::Started(Task::Region), Instant::now());
+    take_up(fixture, recordings);
+    assert!(fixture.jobs.try_recv().is_err(), "the selection is running");
+
+    let Some(Effect::SelectRegion(request)) = fixture.effects().pop() else {
+        panic!("no region is asked for");
+    };
+
+    request
+}
+
+#[test]
+fn recordings_of_the_last_session_are_saved_after_a_capture_that_was_canceled() {
+    let mut fixture = Fixture::new();
+    let recordings = left_behind(&fixture);
+    let request = select_with_left_behind(&mut fixture, &recordings);
+
+    fixture.desktop.region_cancelled(&request);
+
+    for _ in 0..2 {
+        assert_eq!(sent(&fixture).filename, "recording.webp");
+        fixture.finish_job(processed(HistoryEntry::default()));
+    }
+
+    assert_eq!(held(&fixture), NONE);
+    assert_eq!(fixture.desktop.state.status.headline, SAVED);
+
+    // Every other capture that is canceled has nothing to do with them.
+    let request = select_with_left_behind(&mut fixture, &[]);
+
+    fixture.desktop.region_cancelled(&request);
+    assert!(fixture.jobs.try_recv().is_err());
+}
+
+#[test]
+fn recordings_of_the_last_session_are_saved_after_a_question_was_declined() {
+    let mut fixture = Fixture::with_config(use_host);
+    let recordings = left_behind(&fixture);
+    let text = UploadPayload::from_bytes(
+        b"a password".to_vec(),
+        "clipboard.txt".to_owned(),
+        "text/plain".to_owned(),
+    );
+
+    fixture
+        .desktop
+        .handle(DesktopEvent::Started(Task::Clipboard), Instant::now());
+    fixture.jobs.try_recv().unwrap();
+    take_up(&mut fixture, &recordings[..1]);
+    fixture.desktop.handle(
+        DesktopEvent::Job(JobResult::Error {
+            failure: Failure::new(FailureStage::Unseen, ""),
+            payload: Some(Box::new(text)),
+        }),
+        Instant::now(),
+    );
+    assert_eq!(asked(&fixture).unwrap()[0], "Upload this text?");
+    assert!(fixture.jobs.try_recv().is_err(), "the question comes first");
+
+    fixture.desktop.answer_confirmation(false);
+    assert_eq!(sent(&fixture).filename, "recording.webp");
+}
+
+/// The recordings are older, so they do not take the place of what has just happened.
+#[test]
+fn a_failed_capture_is_told_again_after_the_recordings_of_the_last_session() {
+    const REASON: &str = "no display was found";
+
+    let mut fixture = Fixture::new();
+    let recordings = left_behind(&fixture);
+    let request = select_with_left_behind(&mut fixture, &recordings);
+
+    fixture
+        .desktop
+        .region_failed(&request, &anyhow::anyhow!(REASON));
+
+    for _ in 0..2 {
+        assert_eq!(fixture.desktop.state.work, Work::Saving);
+        assert_eq!(sent(&fixture).filename, "recording.webp");
+        fixture.finish_job(processed(HistoryEntry::default()));
+    }
+
+    let state = &fixture.desktop.state;
+
+    assert_eq!(state.status.detail, REASON);
+    assert_eq!(state.latest.ended.as_ref().unwrap().reason, REASON);
+    assert!(matches!(fixture.effects().last(), Some(Effect::ShowSlip)));
+
+    // It is told only once more, and the next capture is not about it.
+    fixture.finish_job(processed(HistoryEntry::default()));
+    assert_eq!(fixture.desktop.state.status.headline, SAVED);
+}
+
+#[test]
+fn recordings_of_the_last_session_wait_while_a_chosen_file_can_be_sent_again() {
+    let mut fixture = Fixture::with_config(use_host);
+    let recordings = left_behind(&fixture);
+
+    send_to_host(&mut fixture);
+    take_up(&mut fixture, &recordings[..1]);
+    // Somebody has to read this result, so nothing follows it.
+    fixture.finish_job(ProcessedUpload {
+        history_warning: Some(UNSAVED.to_owned()),
+        ..processed(HistoryEntry::default())
+    });
+    fixture.desktop.upload_file(PathBuf::from("photo.png"));
+    fixture.jobs.try_recv().unwrap();
+    fixture.fail_job(FailureStage::Upload, "No connection");
+    assert!(fixture.jobs.try_recv().is_err());
+
+    fixture.desktop.retry_unsent();
+    fixture.jobs.try_recv().unwrap();
+    fixture.finish_job(processed(HistoryEntry::default()));
+    assert_eq!(sent(&fixture).filename, "recording.webp");
+}
+
+#[test]
+fn a_new_capture_without_a_folder_waits_behind_the_recordings_of_the_last_session() {
+    let mut fixture = Fixture::with_config(use_host);
+    let recordings = left_behind(&fixture);
+
+    send_to_host(&mut fixture);
+    take_up(&mut fixture, &recordings[..1]);
+    refuse(&mut fixture, "new.png");
+    assert_eq!(sent(&fixture).filename, "recording.webp");
+    fixture.finish_job(processed(HistoryEntry::default()));
+    assert_eq!(sent(&fixture).filename, "new.png");
+
+    // The drive is as full as before, so somebody has to do something first.
+    refuse(&mut fixture, "new.png");
+    assert!(fixture.jobs.try_recv().is_err());
+    assert_eq!(
+        fixture.desktop.state.status.headline,
+        FailureStage::Save.status()
+    );
+}
+
+#[test]
+fn a_recording_that_is_given_up_does_not_come_back_with_the_next_start() {
+    let mut fixture = Fixture::with_config(use_host);
+    let recordings = left_behind(&fixture);
+
+    send_to_host(&mut fixture);
+    take_up(&mut fixture, &recordings);
+    fixture.desktop.let_go();
+    assert_eq!(held(&fixture), NONE);
+    assert!(!recordings.iter().any(|path| path.exists()));
+}
+
 #[test]
 fn a_capture_without_a_folder_is_only_given_up_on_purpose() {
     let mut fixture = with_held_capture();
@@ -350,7 +664,7 @@ fn quitting_asks_about_every_capture_without_a_folder() {
             &["capture.png"][..],
             [
                 "Quit without this capture?",
-                "No folder has taken it, so it is only in memory.",
+                "No folder has taken it, so you cannot get it back.",
                 "capture.png",
             ],
         ),
@@ -358,7 +672,7 @@ fn quitting_asks_about_every_capture_without_a_folder() {
             &["first.png", "second.png"],
             [
                 "Quit without these captures?",
-                "No folder has taken them, so they are only in memory.",
+                "No folder has taken them, so you cannot get them back.",
                 "2 captures",
             ],
         ),
@@ -373,4 +687,279 @@ fn quitting_asks_about_every_capture_without_a_folder() {
         assert!(matches!(fixture.effects()[..], [Effect::Quit]));
         assert_eq!(held(&fixture), NONE);
     }
+}
+
+/// The next start finds them in their files.
+#[test]
+fn quitting_neither_asks_about_recordings_with_a_file_nor_gives_them_up() {
+    let mut fixture = Fixture::new();
+    let recordings = left_behind(&fixture);
+    let request = select_with_left_behind(&mut fixture, &recordings);
+
+    fixture.desktop.quit_requested();
+    fixture.effects();
+    fixture.desktop.region_cancelled(&request);
+    assert!(matches!(fixture.effects()[..], [Effect::Quit]));
+    assert!(fixture.jobs.try_recv().is_err(), "nobody waits for them");
+
+    // Of a capture in memory nothing is left, so that one needs an answer.
+    let mut fixture = with_held_capture();
+    let recordings = left_behind(&fixture);
+    let request = select_with_left_behind(&mut fixture, &recordings);
+
+    fixture.desktop.quit_requested();
+    fixture.desktop.region_cancelled(&request);
+    assert_eq!(asked(&fixture).unwrap()[2], "capture.png");
+    fixture.desktop.answer_confirmation(true);
+    assert!(matches!(fixture.effects()[..], [.., Effect::Quit]));
+    assert_eq!(held(&fixture), ["recording.webp"; 2]);
+    assert!(recordings.iter().all(|path| path.exists()));
+}
+
+#[test]
+fn an_older_failure_keeps_nobody_who_quits_while_recordings_are_saved() {
+    for window in [WindowPresence::Shown, WindowPresence::Closed] {
+        let mut fixture = Fixture::new();
+        let recordings = left_behind(&fixture);
+        let request = select_with_left_behind(&mut fixture, &recordings[..1]);
+
+        fixture.desktop.state.window = window;
+        fixture
+            .desktop
+            .region_failed(&request, &anyhow::anyhow!("no display was found"));
+        sent(&fixture);
+        fixture.effects();
+
+        fixture.desktop.quit_requested();
+        fixture.finish_job(processed(HistoryEntry::default()));
+        assert!(
+            matches!(fixture.effects()[..], [Effect::Quit]),
+            "{window:?}"
+        );
+    }
+}
+
+/// Each of them can take long on another drive, and the next start saves the others as well.
+#[test]
+fn quitting_waits_only_for_the_recording_that_is_being_saved() {
+    let mut fixture = Fixture::new();
+    let recordings = left_behind(&fixture);
+    let request = select_with_left_behind(&mut fixture, &recordings);
+
+    fixture.desktop.region_cancelled(&request);
+    sent(&fixture);
+    fixture.effects();
+
+    fixture.desktop.quit_requested();
+    fixture.finish_job(processed(HistoryEntry::default()));
+    assert!(fixture.jobs.try_recv().is_err());
+    assert!(matches!(fixture.effects()[..], [Effect::Quit]));
+    assert_eq!(held(&fixture), ["recording.webp"]);
+    assert!(recordings[1].exists());
+}
+
+#[test]
+fn quitting_still_waits_for_a_capture_in_memory_behind_the_recordings() {
+    let mut fixture = Fixture::with_config(use_host);
+    let recordings = left_behind(&fixture);
+
+    send_to_host(&mut fixture);
+    take_up(&mut fixture, &recordings);
+    refuse(&mut fixture, "new.png");
+    sent(&fixture);
+    assert_eq!(held(&fixture), ["recording.webp", "new.png"]);
+    fixture.effects();
+
+    fixture.desktop.quit_requested();
+    fixture.finish_job(processed(HistoryEntry::default()));
+    assert_eq!(sent(&fixture).filename, "new.png");
+    assert!(fixture.effects().is_empty());
+
+    fixture.finish_job(processed(HistoryEntry::default()));
+    assert!(matches!(fixture.effects()[..], [Effect::Quit]));
+    assert_eq!(held(&fixture), ["recording.webp"]);
+}
+
+#[test]
+fn recordings_of_the_last_session_are_saved_after_quitting_was_called_off() {
+    let mut fixture = Fixture::with_config(use_host);
+    let recordings = left_behind(&fixture);
+
+    send_to_host(&mut fixture);
+    take_up(&mut fixture, &recordings);
+    fixture
+        .desktop
+        .edit_settings(|draft| draft.lifetime_seconds = 3600);
+
+    // The first time for the capture of the start, and then for one of them.
+    for _ in 0..2 {
+        fixture.desktop.quit_requested();
+        fixture.finish_job(processed(HistoryEntry::default()));
+        assert!(fixture.jobs.try_recv().is_err(), "nobody waits for them");
+        assert_eq!(asked(&fixture).unwrap()[2], "Unsaved settings");
+
+        fixture.desktop.answer_confirmation(false);
+        assert_eq!(sent(&fixture).filename, "recording.webp");
+    }
+
+    fixture.finish_job(processed(HistoryEntry::default()));
+    assert_eq!(held(&fixture), NONE);
+}
+
+/// `ShareR` was started for a recording as MP4, and has no encoder yet.
+fn set_up_with_left_behind(phase: EncoderPhase) -> Fixture {
+    let mut fixture = Fixture::new();
+    let recordings = left_behind(&fixture);
+
+    fixture.desktop.offer_encoder_from(None);
+    take_up(&mut fixture, &recordings[..1]);
+
+    match phase {
+        EncoderPhase::Offered | EncoderPhase::Failed => {}
+
+        EncoderPhase::Ready => end_setup(&mut fixture, false, true),
+
+        EncoderPhase::Downloading { .. } | EncoderPhase::Cancelling { .. } => {
+            fixture.desktop.state.encoder.as_mut().unwrap().phase = phase;
+        }
+    }
+
+    assert!(fixture.jobs.try_recv().is_err(), "the setup comes first");
+    fixture.effects();
+
+    fixture
+}
+
+/// The download thread has ended, with an encoder or without one.
+fn end_setup(fixture: &mut Fixture, cancelled: bool, is_installed: bool) {
+    let result = if is_installed {
+        Ok(PathBuf::from("ffmpeg"))
+    } else {
+        Err(anyhow::anyhow!("canceled"))
+    };
+
+    fixture.desktop.handle(
+        DesktopEvent::Encoder(EncoderEvent::Finished { cancelled, result }),
+        Instant::now(),
+    );
+}
+
+#[test]
+fn recordings_of_the_last_session_are_saved_after_the_encoder_setup_was_closed() {
+    type Close = fn(&mut Fixture);
+
+    let cancelling = EncoderPhase::Cancelling { progress: None };
+    let ways: [(EncoderPhase, Close); 5] = [
+        (EncoderPhase::Offered, |fixture| {
+            fixture.desktop.cancel_encoder_setup();
+        }),
+        (EncoderPhase::Ready, |fixture| {
+            fixture.desktop.cancel_encoder_setup();
+        }),
+        (EncoderPhase::Ready, |fixture| {
+            fixture.desktop.window_closed();
+        }),
+        (cancelling, |fixture| end_setup(fixture, true, false)),
+        // It came too late, so the encoder is there.
+        (cancelling, |fixture| end_setup(fixture, true, true)),
+    ];
+
+    for (index, (phase, close)) in ways.into_iter().enumerate() {
+        let mut fixture = set_up_with_left_behind(phase);
+
+        close(&mut fixture);
+        assert_eq!(fixture.desktop.state.work, Work::Saving, "way {index}");
+        assert_eq!(sent(&fixture).filename, "recording.webp", "way {index}");
+    }
+
+    // What the user goes on to record comes first.
+    let mut fixture = set_up_with_left_behind(EncoderPhase::Offered);
+
+    fixture.desktop.record_as_webp();
+    assert!(matches!(fixture.desktop.state.work, Work::Selecting(_)));
+    assert!(fixture.jobs.try_recv().is_err());
+}
+
+/// Whoever closes the window does not answer any more, and has read what it was about.
+#[test]
+fn recordings_of_the_last_session_are_saved_after_the_window_was_closed_on_a_question() {
+    // Whether there is a draft, for which the window is only hidden, and whether it was closed
+    // without asking `ShareR`.
+    let ways = [
+        (FailureStage::Unseen, false, false),
+        (FailureStage::Unseen, true, false),
+        (FailureStage::Unseen, false, true),
+        (FailureStage::Metadata, false, false),
+        (FailureStage::Metadata, false, true),
+    ];
+
+    for (index, (stage, has_draft, vanishes)) in ways.into_iter().enumerate() {
+        let mut fixture = Fixture::with_config(use_host);
+        let recordings = left_behind(&fixture);
+
+        fixture.desktop.state.tray_available = true;
+        fixture
+            .desktop
+            .handle(DesktopEvent::Started(Task::Clipboard), Instant::now());
+        fixture.jobs.try_recv().unwrap();
+        take_up(&mut fixture, &recordings[..1]);
+        give_back(&mut fixture, "copied", stage);
+        fixture.desktop.window_shown();
+
+        if has_draft {
+            fixture
+                .desktop
+                .edit_settings(|draft| draft.lifetime_seconds = 3600);
+        }
+
+        assert!(asked(&fixture).is_some(), "way {index}");
+        assert!(fixture.jobs.try_recv().is_err(), "way {index}");
+        fixture.effects();
+
+        if !vanishes {
+            fixture.desktop.close_requested();
+        }
+
+        if has_draft {
+            assert!(matches!(fixture.effects()[..], [Effect::HideWindow]));
+            fixture.desktop.window_hidden();
+        } else {
+            fixture.desktop.window_closed();
+        }
+
+        assert_eq!(sent(&fixture).filename, "recording.webp", "way {index}");
+        fixture.effects();
+
+        fixture.finish_job(processed(HistoryEntry::default()));
+        assert_eq!(asked(&fixture), None);
+        assert_eq!(fixture.desktop.state.status.headline, SAVED, "way {index}");
+        assert!(
+            matches!(fixture.effects()[..], [Effect::ShowSlip]),
+            "way {index}"
+        );
+    }
+}
+
+/// Somebody has to read why there is no link, and can try again there.
+#[test]
+fn a_failed_upload_stays_in_view_before_the_recordings_of_the_last_session() {
+    let mut fixture = Fixture::with_config(use_host);
+    let recordings = left_behind(&fixture);
+
+    send_to_host(&mut fixture);
+    take_up(&mut fixture, &recordings[..1]);
+    fixture.finish_job(ProcessedUpload {
+        upload_failure: Some(Failure::new(FailureStage::Upload, "No connection")),
+        ..processed(HistoryEntry {
+            local_path: "capture.png".to_owned(),
+            ..HistoryEntry::default()
+        })
+    });
+    assert!(fixture.jobs.try_recv().is_err());
+    assert_eq!(held(&fixture), ["recording.webp"]);
+
+    // The next capture takes its place, and they follow.
+    send_to_host(&mut fixture);
+    fixture.finish_job(processed(HistoryEntry::default()));
+    assert_eq!(sent(&fixture).filename, "recording.webp");
 }

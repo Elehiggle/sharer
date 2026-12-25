@@ -122,7 +122,7 @@ impl CapturePage {
             _ => words::safe(&desktop.state.status.detail),
         };
         let cancel = cancel_button(work, cx)
-            .track_focus(&self.public_action)
+            .track_focus(&self.public_focus.action)
             .w_full()
             .mt(px(14.));
         let file = desktop.state.job_file.as_ref().map(|file| {

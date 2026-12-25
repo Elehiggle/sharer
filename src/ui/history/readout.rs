@@ -187,7 +187,7 @@ impl HistoryPage {
         });
         // With two things to copy the bar is full. The menu has the rest.
         let other = (!has_both)
-            .then(|| places.public_action(self.public_part(&places, cx)))
+            .then(|| self.public_part(&places, cx).into_action())
             .flatten()
             .map(|action| {
                 self.short(action, record, cx)
@@ -264,7 +264,7 @@ impl HistoryPage {
             is_rescued: false,
             is_recorded: true,
             answers: &self.answers,
-            action: &self.public_action,
+            focus: &self.public_focus,
             desktop: self.desktop.read(cx),
         }
     }

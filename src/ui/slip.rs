@@ -38,6 +38,7 @@ use super::{
         thumbnail::Thumbnail,
         verbs::{Subject, Verb, upload_label},
     },
+    window::pointer,
     words::{self, TRAY},
 };
 use crate::app::{
@@ -76,7 +77,7 @@ pub(crate) struct SlipView {
     frame: SlipFrame,
     /// The slip whose time is running, by its number.
     serial: Option<u64>,
-    /// The pointer is over the card, or was when it left the window.
+    /// The pointer is over the card, as far as its last place tells.
     is_over: bool,
     is_touched: bool,
     term: Term,
@@ -882,7 +883,9 @@ impl Render for SlipView {
             .on_hover(cx.listener(|view, is_over, _, cx| {
                 view.is_over = *is_over;
                 cx.notify();
-            }));
+            }))
+            // On a Mac a card that somebody has pointed at would stay forever without this.
+            .child(pointer::follow_exit(&self.desktop));
         let surface = div()
             .relative()
             .size_full()

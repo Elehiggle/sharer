@@ -3,8 +3,9 @@
 use std::{rc::Rc, sync::Arc, time::Duration};
 
 use gpui_kit::{
-    App, AppContext as _, Bounds, DisplayId, ElementId, MouseButton, MouseExitEvent, Pixels,
-    PlatformInput, Point, Size, TestAppContext, Window, WindowHandle, point, px, size,
+    App, AppContext as _, Bounds, DisplayId, ElementId, InputEvent as _, MouseButton,
+    MouseDownEvent, MouseExitEvent, MouseMoveEvent, Pixels, PlatformInput, Point, Size,
+    TestAppContext, VisualTestContext, Window, WindowHandle, point, px, size,
     test::{ElementSnapshot, TestEventExt as _, TestWindowExt},
 };
 use image::{Rgba, RgbaImage};
@@ -19,7 +20,7 @@ use crate::{
         selection::{Decision, Destination, Goal, RegionOverlay, Selection, aim::Aim},
         theme::Palette as _,
         widgets::paint::rect,
-        words::Ending,
+        words::{ENTER, Ending, by_system},
     },
 };
 
@@ -183,8 +184,25 @@ impl<'a> Desk<'a> {
         self.settle();
     }
 
+    /// The key is still down. Only the X server does not say that this is no new press.
+    fn repeat_key(&mut self, key: &str) {
+        if cfg!(target_os = "linux") {
+            self.hold_key(key);
+        }
+
+        self.on(0, |window, cx| window.key_down(key, true, cx));
+        self.settle();
+    }
+
     fn let_go_of(&mut self, key: &str) {
         self.on(0, |window, cx| window.key_up(key, cx));
+        self.settle();
+    }
+
+    /// Another window takes the keyboard for a moment.
+    fn lose_the_keyboard(&mut self) {
+        VisualTestContext::from_window(self.overlays[0].into(), self.cx).deactivate_window();
+        self.on(0, |window, _| window.activate_window());
         self.settle();
     }
 
@@ -238,10 +256,12 @@ impl<'a> Desk<'a> {
 }
 
 /// A screenshot that stays on this computer.
+///
+/// With one pixel for each point every system tells the same sizes.
 const fn goal() -> Goal {
     Goal {
         purpose: SelectionPurpose::Screenshot,
-        resolution: CaptureResolution::Native,
+        resolution: CaptureResolution::Logical,
         destination: Destination::Here,
         stop: Ending::Elsewhere("Stop it in ShareR"),
         farewell: None,
@@ -459,6 +479,93 @@ fn enter_takes_what_is_offered(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_held_enter_never_takes_what_it_has_just_outlined(cx: &mut TestAppContext) {
+    let mut desk = Desk::open_for(cx, public_goal());
+
+    desk.point_at(500, 300);
+    desk.leave();
+    desk.hold_key("enter");
+    desk.repeat_key("enter");
+    assert_eq!(desk.outcome(), Outcome::Open);
+    assert_eq!(
+        desk.size_label().as_deref(),
+        Some("1280 × 960, Entire display")
+    );
+
+    desk.let_go_of("enter");
+    desk.press("enter");
+    assert_eq!(desk.outcome(), chosen(0, (0, 0), (1280, 960)));
+}
+
+#[gpui_kit::test]
+fn a_held_escape_never_leaves_after_it_has_taken_back_a_frame(cx: &mut TestAppContext) {
+    let mut desk = Desk::open(cx);
+
+    desk.press("space");
+    desk.hold_key("escape");
+    desk.repeat_key("escape");
+    assert_eq!(desk.outcome(), Outcome::Open);
+
+    desk.let_go_of("escape");
+    desk.press("escape");
+    assert_eq!(desk.outcome(), Outcome::Left);
+}
+
+/// It may belong to the shortcut, or to the program that had the keyboard before.
+#[gpui_kit::test]
+fn a_key_that_was_down_before_the_selection_does_nothing(cx: &mut TestAppContext) {
+    let taken = chosen(0, (320, 240), (640, 240));
+
+    for (key, outcome) in [("enter", taken), ("escape", Outcome::Left)] {
+        let mut desk = Desk::open(cx);
+
+        desk.point_at(500, 300);
+        // What `held_key` answers when the overlay gets the keyboard.
+        desk.selection
+            .desk
+            .update(desk.cx, |desk, _| desk.begin_keys(Some(key)));
+        desk.repeat_key(key);
+        assert_eq!(desk.outcome(), Outcome::Open, "{key}");
+
+        desk.let_go_of(key);
+        desk.press(key);
+        assert_eq!(desk.outcome(), outcome, "{key}");
+    }
+}
+
+/// The next press of the same key is a new one, or it would do nothing without a word.
+#[gpui_kit::test]
+fn a_key_counts_again_after_its_release_got_lost(cx: &mut TestAppContext) {
+    let mut desk = Desk::open(cx);
+
+    desk.point_at(500, 300);
+    desk.press("space");
+    desk.hold_key("escape");
+    desk.lose_the_keyboard();
+    desk.hold_key("escape");
+    assert_eq!(desk.outcome(), Outcome::Left);
+}
+
+/// macOS never tells that a key was released that went down together with Command.
+#[cfg(not(target_os = "linux"))]
+#[gpui_kit::test]
+fn a_color_can_be_copied_twice_without_a_release_between(cx: &mut TestAppContext) {
+    let mut desk = Desk::open(cx);
+
+    desk.point_at(500, 300);
+
+    for _ in 0..2 {
+        desk.cx
+            .write_to_clipboard(gpui_kit::ClipboardItem::new_string("other".to_owned()));
+        desk.hold_key("cmd-c");
+
+        let copied = desk.cx.read_from_clipboard().and_then(|item| item.text());
+
+        assert_eq!(copied.as_deref(), Some(TEAL));
+    }
+}
+
+#[gpui_kit::test]
 fn arrow_keys_place_single_pixels(cx: &mut TestAppContext) {
     let mut desk = Desk::open(cx);
 
@@ -583,8 +690,10 @@ fn the_keys_stay_on_displays_with_an_overlay(cx: &mut TestAppContext) {
 
     // Neither the other display nor its window is promised.
     assert_eq!(
-        desk.lesson().as_deref(),
-        Some("Space sets a corner. Enter selects the outlined area. Escape cancels")
+        desk.lesson(),
+        Some(format!(
+            "Space sets a corner. {ENTER} selects the outlined area. Escape cancels"
+        ))
     );
 
     desk.press("enter");
@@ -716,7 +825,7 @@ fn nobody_is_sent_to_windows_that_cannot_be_taken(cx: &mut TestAppContext) {
         desk.press("left");
         assert_eq!(
             desk.lesson().unwrap(),
-            format!("Space sets a corner. {next}Enter selects the outlined area. Escape cancels")
+            format!("Space sets a corner. {next}{ENTER} selects the outlined area. Escape cancels")
         );
     }
 }
@@ -783,6 +892,25 @@ fn a_recording_says_how_it_ends(cx: &mut TestAppContext) {
     desk.hold_at(100, 100);
     desk.let_go_at(299, 199);
     assert_eq!(desk.outcome(), chosen(0, (100, 100), (200, 100)));
+}
+
+/// Only macOS selects in points. Here each of them is two pixels wide and high.
+#[gpui_kit::test]
+fn a_size_is_that_of_the_file(cx: &mut TestAppContext) {
+    let mut desk = Desk::open_for(
+        cx,
+        Goal {
+            resolution: CaptureResolution::Native,
+            ..goal()
+        },
+    );
+
+    desk.hold_at(100, 100);
+    desk.drag_to(299, 199);
+    assert_eq!(
+        desk.size_label().as_deref(),
+        Some(by_system("400 × 200", "200 × 100"))
+    );
 }
 
 /// Nothing that `ShareR` shows afterwards would stay out of such a recording.
@@ -1167,6 +1295,73 @@ fn nothing_can_be_taken_on_a_display_that_the_overlay_has_left(cx: &mut TestAppC
         desk.press("enter");
         assert_eq!(desk.outcome(), chosen(1, (1280, 100), (512, 512)));
     }
+}
+
+/// The last frame of the first display is still on the screen when the mouse goes on.
+#[gpui_kit::test]
+fn the_mouse_never_leads_back_to_a_display_that_the_overlay_has_left(cx: &mut TestAppContext) {
+    let position = at(130, 110);
+    let late = [
+        MouseMoveEvent {
+            position,
+            ..MouseMoveEvent::default()
+        }
+        .to_platform_input(),
+        MouseDownEvent {
+            position,
+            ..MouseDownEvent::default()
+        }
+        .to_platform_input(),
+    ];
+
+    for event in late {
+        let screens = vec![
+            display((1280, 960), (0, 0)),
+            display((1024, 512), (1280, 0)),
+        ];
+        let mut desk = Desk::open_some(cx, screens, 1, public_goal());
+
+        desk.point_at(100, 100);
+        desk.overlays[0]
+            .update(desk.cx, |overlay, window, cx| {
+                overlay.show_screen(1, window, cx);
+                window.dispatch_event(event, cx);
+            })
+            .unwrap();
+        desk.settle();
+        assert_eq!(desk.size_label(), None);
+
+        desk.press("enter");
+        assert_eq!(desk.outcome(), Outcome::Open);
+        desk.press("enter");
+        assert_eq!(desk.outcome(), chosen(1, (1280, 0), (1024, 512)));
+    }
+}
+
+/// The window was on the second display from the beginning, and the mouse in it as well.
+#[gpui_kit::test]
+fn the_hand_rests_when_its_overlay_shows_another_display(cx: &mut TestAppContext) {
+    let screens = vec![
+        display((1280, 960), (0, 0)),
+        display((1024, 512), (1280, 0)).with_window("Mail", [0., 0., 0.5, 1.]),
+    ];
+    let mut desk = Desk::open_some(cx, screens, 1, goal());
+
+    desk.point_at(700, 300);
+    desk.overlays[0]
+        .update(desk.cx, |overlay, window, cx| {
+            overlay.show_screen(1, window, cx);
+        })
+        .unwrap();
+    desk.press("tab");
+    assert_eq!(desk.size_label().as_deref(), Some("512 × 512, Mail"));
+
+    desk.point_at(701, 300);
+    assert_eq!(
+        desk.size_label().as_deref(),
+        Some("512 × 512, Mail"),
+        "a tremor"
+    );
 }
 
 /// A frame may reach the edges of the display on any of its sides.

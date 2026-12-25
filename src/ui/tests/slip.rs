@@ -3,9 +3,13 @@
 use std::time::{Duration, Instant};
 
 use gpui_kit::{TestAppContext, px};
-use sharer::{history::HistoryEntry, upload::UploaderKind};
+use sharer::{
+    history::HistoryEntry,
+    presentation::{COMPUTER, by_system},
+    upload::UploaderKind,
+};
 
-use super::harness::{LINK, TestApp, uploading};
+use super::harness::{LINK, TestApp, plain_shortcuts, uploading};
 use crate::{
     app::{
         desktop::{Desktop, DesktopEvent},
@@ -59,8 +63,8 @@ fn a_saved_capture_offers_what_people_do_next(cx: &mut TestAppContext) {
     app.slip(saved);
     assert_eq!(slip(&mut app), Some(Slip::Result));
     assert_eq!(
-        app.find("slip-body").label(),
-        Some("Saved on this PC. region.png. Image copied")
+        spoken(&mut app),
+        format!("Saved on this {COMPUTER}. region.png. Image copied")
     );
     assert_eq!(app.find("slip-copy").label(), Some("Copy image"));
     assert_eq!(app.find("slip-open").label(), Some("Open"));
@@ -82,8 +86,8 @@ fn what_the_clipboard_has_of_an_hdr_capture_is_named(cx: &mut TestAppContext) {
         finish_record(desktop, entry, Some(Copied::Image));
     });
     assert_eq!(
-        app.find("slip-body").label(),
-        Some("Saved on this PC. region-hdr.jpg. Standard version copied")
+        spoken(&mut app),
+        format!("Saved on this {COMPUTER}. region-hdr.jpg. Standard version copied")
     );
 }
 
@@ -100,6 +104,28 @@ fn a_slip_leaves_after_it_could_be_read(cx: &mut TestAppContext) {
     app.wait(A_WHILE);
     assert_eq!(slip(&mut app), Some(Slip::Result));
     app.wait(MORE);
+    assert_eq!(slip(&mut app), None);
+}
+
+#[gpui_kit::test]
+fn a_slip_leaves_after_the_pointer_has_left_it(cx: &mut TestAppContext) {
+    let mut app = TestApp::open(cx);
+
+    app.slip(saved);
+    app.point_at("slip-body");
+
+    // Elsewhere the window has to know that the pointer is there, which that of a test denies.
+    if cfg!(target_os = "macos") {
+        app.wait(A_WHILE + MORE);
+        assert_eq!(slip(&mut app), Some(Slip::Result), "somebody reads it");
+    }
+
+    app.point_elsewhere();
+
+    let place = app.with(|window, _| window.mouse_position());
+
+    assert!(place.x < px(0.), "the next frame looks for it at {place:?}");
+    app.wait(A_WHILE + MORE);
     assert_eq!(slip(&mut app), None);
 }
 
@@ -172,7 +198,7 @@ fn a_refused_shortcut_can_stop_the_recording(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_recording_says_how_it_ends(cx: &mut TestAppContext) {
-    let mut app = TestApp::open(cx);
+    let mut app = TestApp::open_with(cx, plain_shortcuts);
     let begin = |desktop: &mut Desktop| {
         desktop.state.work = recording();
         desktop.tell_of_recording();
@@ -182,7 +208,7 @@ fn a_recording_says_how_it_ends(cx: &mut TestAppContext) {
     assert_eq!(slip(&mut app), Some(Slip::Recording));
     assert_eq!(
         spoken(&mut app),
-        "Recording. Ctrl+Shift+PrtSc stops it. Stops automatically at 5:00."
+        "Recording. Ctrl+Shift+F9 stops it. Stops automatically at 5:00."
     );
     app.wait(A_WHILE + MORE);
     assert_eq!(slip(&mut app), None, "it is no control panel");
@@ -269,7 +295,7 @@ fn a_refused_command_leaves_a_way_to_end_the_recording(cx: &mut TestAppContext) 
 
 #[gpui_kit::test]
 fn dead_shortcuts_are_named_and_can_be_changed(cx: &mut TestAppContext) {
-    let mut app = TestApp::open(cx);
+    let mut app = TestApp::open_with(cx, plain_shortcuts);
 
     app.slip(|desktop| {
         desktop
@@ -282,7 +308,7 @@ fn dead_shortcuts_are_named_and_can_be_changed(cx: &mut TestAppContext) {
     assert_eq!(slip(&mut app), Some(Slip::DeadShortcuts));
     assert_eq!(
         spoken(&mut app),
-        "A shortcut does not work. Ctrl+PrtSc is used by another app. \
+        "A shortcut does not work. Ctrl+Shift+F8 is used by another app. \
          Capture region needs other keys."
     );
     assert_eq!(app.find("slip-keys").label(), Some("Change keys"));
@@ -300,9 +326,13 @@ fn the_first_closed_window_says_that_sharer_stays(cx: &mut TestAppContext) {
     app.change(Desktop::close_requested);
     app.slip(|_| {});
     assert_eq!(slip(&mut app), Some(Slip::StillRunning));
+    // Most people see it with the shortcuts that their system came with.
     assert_eq!(
-        app.find("slip-body").label(),
-        Some("ShareR keeps running. Its icon is in the tray. Ctrl+PrtSc still captures.")
+        spoken(&mut app),
+        by_system(
+            "ShareR keeps running. Its icon is in the menu bar. Cmd+Shift+2 still captures.",
+            "ShareR keeps running. Its icon is in the tray. Ctrl+PrtSc still captures."
+        )
     );
     app.effects();
     app.click("slip-quit");
@@ -322,8 +352,12 @@ fn the_longest_keys_have_room(cx: &mut TestAppContext) {
     app.slip(|_| {});
     assert_eq!(
         spoken(&mut app),
-        "ShareR keeps running. Its icon is in the tray. \
-         Ctrl+Alt+Shift+Numpad Multiply still captures."
+        by_system(
+            "ShareR keeps running. Its icon is in the menu bar. \
+             Ctrl+Option+Shift+Numpad Multiply still captures.",
+            "ShareR keeps running. Its icon is in the tray. \
+             Ctrl+Alt+Shift+Numpad Multiply still captures."
+        )
     );
 
     // The line breaks and is never cut off, so it only must not run into the button.
@@ -402,7 +436,7 @@ fn a_failed_upload_stays_until_somebody_has_seen_it(cx: &mut TestAppContext) {
     assert_eq!(slip(&mut app), Some(Slip::Failure));
     assert_eq!(
         spoken(&mut app),
-        "Upload failed. No connection. Your file is safe on this PC."
+        format!("Upload failed. No connection. Your file is safe on this {COMPUTER}.")
     );
     assert_eq!(app.find("slip-retry").label(), Some("Try again"));
     assert!(!app.shows("slip-remedy"));

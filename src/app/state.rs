@@ -21,9 +21,9 @@ use sharer::{
 use super::{
     excerpt::Excerpt,
     history::{HistoryRow, RowToken},
-    job::FailureStage,
+    job::{FailureStage, UploadOptions},
     landing::Landing,
-    picture_file::{Head, Picture},
+    picture_file::{Head, Picture, Stamp},
     slip::Slip,
     told::Told,
 };
@@ -307,7 +307,7 @@ pub(crate) struct JobFile {
     pub name: String,
     /// Zero until the worker has opened the file.
     pub size_bytes: u64,
-    /// A new capture that is not saved anywhere.
+    /// A new capture that is not saved anywhere. A held recording has a file already.
     pub is_only_copy: bool,
     /// How it begins, if it is a text that was copied.
     pub excerpt: Option<Excerpt>,
@@ -562,6 +562,10 @@ pub(crate) struct Latest {
     pub preview: Preview,
     /// How long the recording took, if it was made in this session.
     pub playtime: Option<Duration>,
+    /// How large the file was when its preview was read.
+    ///
+    /// Another program can have changed it since the receipt was written.
+    pub file_bytes: Option<u64>,
     /// How the text begins that was uploaded from the clipboard. No file has it.
     pub excerpt: Option<Excerpt>,
 }
@@ -578,6 +582,13 @@ pub(crate) enum Unfinished {
 }
 
 impl Latest {
+    /// The size of the file as it is shown. Without a file only the receipt knows it.
+    pub(crate) fn size_bytes(&self) -> u64 {
+        self.file_bytes
+            .filter(|_| !self.receipt.local_path.is_empty())
+            .unwrap_or(self.receipt.size_bytes)
+    }
+
     /// What can be tried once more as it is, without another setting.
     pub(crate) fn unfinished(&self) -> Option<Unfinished> {
         if self.ended.is_none() {
@@ -817,9 +828,14 @@ pub(crate) enum ConfirmedAction {
         file: Box<UploadPayload>,
         /// The capture in whose place it was found.
         capture: Option<Box<HistoryEntry>>,
+        /// How it goes out. The settings can change while the question is open.
+        options: Box<UploadOptions>,
     },
     /// The text that was on the clipboard.
-    UploadText(Box<UploadPayload>),
+    UploadText {
+        text: Box<UploadPayload>,
+        options: Box<UploadOptions>,
+    },
     OpenLatestDeletionPage {
         name: String,
         receipt: Box<Receipt>,
@@ -900,6 +916,8 @@ pub(crate) struct HistoryState {
     pub thumbnails: BTreeMap<i64, Picture>,
     /// Size and format of the same pictures. They arrive with the records.
     pub heads: BTreeMap<i64, Head>,
+    /// What the files of all these records were like when they were looked at.
+    pub stamps: BTreeMap<i64, Stamp>,
     /// Records whose picture may still come.
     pub awaited: BTreeSet<i64>,
     pub page: usize,
@@ -963,7 +981,7 @@ pub(crate) struct UiState {
     /// Nothing between two jobs, and while a recording or the clipboard has no name yet.
     pub job_file: Option<JobFile>,
     pub latest: Latest,
-    /// Captures that no folder has taken, the oldest first. They are only in memory.
+    /// Captures that no folder has taken, the oldest first.
     pub held: Vec<JobFile>,
     /// The chosen region that has become the latest result, or will.
     pub landing: Option<Landing>,
@@ -1007,6 +1025,13 @@ impl Default for Abilities {
 }
 
 impl UiState {
+    /// The held captures that are gone once `ShareR` has quit.
+    ///
+    /// A finished recording has a file, and the next start saves it.
+    pub(crate) fn held_in_memory(&self) -> impl Iterator<Item = &JobFile> {
+        self.held.iter().filter(|capture| capture.is_only_copy)
+    }
+
     /// Whether the file of the result is being sent right now.
     pub(crate) fn is_uploading_latest(&self) -> bool {
         self.work.is_uploading() && self.latest.is_source

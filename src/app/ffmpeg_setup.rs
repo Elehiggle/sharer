@@ -99,6 +99,8 @@ impl Desktop {
                 self.close_finished_encoder_setup();
             }
         }
+
+        self.turn_to_left_behind();
     }
 
     /// Start the recording that had to wait for the encoder.
@@ -273,6 +275,8 @@ impl Desktop {
                 ));
             }
         }
+
+        self.turn_to_left_behind();
     }
 
     fn close_encoder_setup(&mut self, status: Status) {

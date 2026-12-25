@@ -16,9 +16,7 @@ use std::{
     time::Duration,
 };
 
-use async_channel::{Sender, TrySendError};
-
-use super::Request;
+use super::{Request, Requests};
 
 const SOCKET_FILE: &str = "instance.sock";
 /// How long either side waits for the other one.
@@ -36,7 +34,7 @@ pub(super) struct Listener {
 
 impl Listener {
     /// Only the owner of the lock may call this.
-    pub(super) fn start(profile: &Path, requests: Sender<Request>) -> io::Result<Self> {
+    pub(super) fn start(profile: &Path, mut requests: Requests) -> io::Result<Self> {
         let path = profile.join(SOCKET_FILE);
 
         // Nobody listens there any more: the lock was free.
@@ -53,7 +51,7 @@ impl Listener {
         let is_over = Arc::clone(&stopping);
         let thread = thread::Builder::new()
             .name("sharer-instance".to_owned())
-            .spawn(move || listen(&socket, &requests, &is_over))?;
+            .spawn(move || listen(&socket, &mut requests, &is_over))?;
 
         Ok(Self {
             path,
@@ -122,7 +120,7 @@ fn by_short_path<T>(socket: &Path, reach: impl FnOnce(&Path) -> io::Result<T>) -
     reach(&link.join(file))
 }
 
-fn listen(socket: &UnixListener, requests: &Sender<Request>, is_over: &AtomicBool) {
+fn listen(socket: &UnixListener, requests: &mut Requests, is_over: &AtomicBool) {
     while !is_over.load(Ordering::Acquire) {
         let connection = socket.accept();
 
@@ -143,27 +141,27 @@ fn listen(socket: &UnixListener, requests: &Sender<Request>, is_over: &AtomicBoo
     }
 }
 
-fn serve(stream: &mut UnixStream, requests: &Sender<Request>) -> io::Result<()> {
+fn serve(stream: &mut UnixStream, requests: &mut Requests) -> io::Result<()> {
     let mut question = [0];
 
     stream.set_read_timeout(Some(PATIENCE))?;
     stream.set_write_timeout(Some(PATIENCE))?;
     stream.read_exact(&mut question)?;
 
-    let Some(request) = Request::from_code(question[0]) else {
-        return Ok(());
-    };
-
-    match requests.try_send(request) {
-        // The same was asked for often enough.
-        Ok(()) | Err(TrySendError::Full(_)) => stream.write_all(&question),
-        Err(TrySendError::Closed(_)) => Ok(()),
+    // The answer is a promise. Without one, the other start asks again or takes over.
+    if Request::from_code(question[0]).is_some_and(|request| requests.pass_on(request)) {
+        stream.write_all(&question)?;
     }
+
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
+
     use super::*;
+    use crate::cli::Task;
 
     fn listener() -> (
         tempfile::TempDir,
@@ -171,8 +169,8 @@ mod tests {
         async_channel::Receiver<Request>,
     ) {
         let profile = tempfile::tempdir().unwrap();
-        let (sender, requests) = async_channel::bounded(Request::ALL.len());
-        let listener = Listener::start(profile.path(), sender).unwrap();
+        let (queue, requests) = async_channel::unbounded();
+        let listener = Listener::start(profile.path(), Requests::new(queue)).unwrap();
 
         (profile, listener, requests)
     }
@@ -184,6 +182,37 @@ mod tests {
         for request in Request::ALL {
             ask(profile.path(), request).unwrap();
             assert_eq!(requests.try_recv(), Ok(request));
+        }
+    }
+
+    /// Nobody reads the requests while the app is busy.
+    #[test]
+    fn a_confirmed_request_arrives_behind_any_number_of_others() {
+        let (profile, _listener, requests) = listener();
+        let recording = Request::Start(Task::Recording);
+        let others = Request::ALL.repeat(3);
+
+        for request in &others {
+            ask(profile.path(), *request).unwrap();
+        }
+
+        ask(profile.path(), recording).unwrap();
+        assert_eq!(requests.len(), others.len() + 1);
+        assert_eq!(
+            iter::from_fn(|| requests.try_recv().ok()).last(),
+            Some(recording)
+        );
+    }
+
+    #[test]
+    fn nothing_is_confirmed_once_the_app_has_stopped_reading() {
+        let (profile, _listener, requests) = listener();
+
+        ask(profile.path(), Request::Show).unwrap();
+        requests.close();
+
+        for request in [Request::Show, Request::Start(Task::Recording)] {
+            assert!(ask(profile.path(), request).is_err(), "{request:?}");
         }
     }
 

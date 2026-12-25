@@ -15,7 +15,7 @@ use std::{
 use super::{
     desktop::Desktop,
     landing::Landing,
-    picture_file::{self, Bounds, Contents, Picture, Turns},
+    picture_file::{self, Bounds, Contents, Picture, Stamp, Turns},
     state::{HistoryState, Page},
 };
 
@@ -38,6 +38,8 @@ const REPLIES_PER_TURN: usize = 4;
 struct Wanted {
     entry_id: i64,
     path: PathBuf,
+    /// Another program can put another picture there.
+    stamp: Option<Stamp>,
 }
 
 struct Request {
@@ -209,6 +211,7 @@ impl Desktop {
                 wanted.push(Wanted {
                     entry_id,
                     path: PathBuf::from(&row.local_path),
+                    stamp: history.stamps.get(&entry_id).copied(),
                 });
             }
         }
@@ -220,14 +223,17 @@ impl Desktop {
             .as_ref()
             .filter(|landing| landing.has_arrived() && landing.is_exact())
             .and_then(Landing::picture);
+        let decoded = self.previewer.source().map(|(_, stamp)| stamp);
         let heads = history.heads.clone();
         // Somebody looks at the new row at once, and its pixels are still there.
         let known = |item: &Wanted| {
             let is_latest = item.path.as_os_str() == latest.receipt.local_path.as_str();
             // Only a file with dimensions is a picture.
             let is_picture = heads.contains_key(&item.entry_id) && latest.playtime.is_none();
+            // The file can have changed since the Capture page has read it.
+            let is_same = decoded.is_none_or(|stamp| item.stamp == Some(stamp));
 
-            (is_latest && is_picture)
+            (is_latest && is_picture && is_same)
                 .then(|| latest.preview.picture().or(landed)?.copy_for(BOUNDS))
                 .flatten()
         };
@@ -312,7 +318,7 @@ fn decode_requests(
     }
 }
 
-fn decode(Wanted { entry_id, path }: &Wanted, turns: &Turns) -> Reply {
+fn decode(Wanted { entry_id, path, .. }: &Wanted, turns: &Turns) -> Reply {
     let picture = match picture_file::load_thumbnail(path, BOUNDS, turns) {
         Ok(Contents::Picture(picture)) => Some(picture),
         Ok(Contents::Other { .. } | Contents::TooLarge { .. }) | Err(_) => None,

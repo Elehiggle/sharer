@@ -4,7 +4,7 @@
 //! The window must not stand still for that long, so a thread of its own asks.
 
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Weak,
         mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
@@ -18,6 +18,7 @@ use sharer::storage::{LocalFile, look_for_local_file};
 use super::{
     desktop::Desktop,
     fault::FAULT,
+    picture_file::Stamp,
     state::{Notice, NoticeArea, Wait},
 };
 
@@ -46,6 +47,13 @@ enum Kind {
     Wish,
     /// A wish that changes the clipboard, only for as long as this is there.
     Copy(#[expect(dead_code, reason = "a thread only looks whether it is still there")] Arc<()>),
+}
+
+/// What another program has changed since the files on screen were read.
+#[derive(Debug, Default)]
+pub(super) struct Changed {
+    is_latest: bool,
+    is_listed: bool,
 }
 
 /// What a drive says about the file of a capture.
@@ -122,6 +130,83 @@ impl Desktop {
         A: FnOnce(&mut Self) + Send + 'static,
     {
         self.send_to_drive(Kind::Work, area, work);
+    }
+
+    /// Look whether another program has changed a file whose picture is shown.
+    ///
+    /// Nobody waits for the answer, and without a change an open menu keeps its rows.
+    pub(super) fn glance_at_files(&mut self) {
+        // As long as a drive is away, one look at it is enough.
+        if self.glance.is_some() {
+            return;
+        }
+
+        let history = &self.state.history;
+        let listed = history
+            .rows
+            .iter()
+            .chain(&history.recent)
+            // Any other list is about to come, or was not wanted.
+            .filter(|_| history.is_loaded())
+            .filter_map(|row| {
+                let stamp = history.stamps.get(&row.token.entry_id)?;
+
+                Some((PathBuf::from(&row.local_path), *stamp))
+            })
+            .collect::<Vec<_>>();
+        let latest = self
+            .previewer
+            .source()
+            .map(|(path, stamp)| (path.to_owned(), stamp));
+        let (done, glance) = mpsc::sync_channel(1);
+        // Without a thread the pictures stay as they are.
+        let _ = thread::Builder::new()
+            .name("sharer-glance".to_owned())
+            .spawn(move || {
+                done.send(Changed {
+                    // A file that is gone or out of reach has no other picture.
+                    is_latest: latest.is_some_and(|(path, stamp)| {
+                        Stamp::of(&path).is_some_and(|current| current != stamp)
+                    }),
+                    is_listed: listed
+                        .iter()
+                        .any(|(path, stamp)| Stamp::of(path) != Some(*stamp)),
+                })
+            });
+
+        self.glance = Some(glance);
+    }
+
+    pub(super) const fn is_glancing(&self) -> bool {
+        self.glance.is_some()
+    }
+
+    /// Show what other programs have changed. Returns whether there is something new.
+    pub(super) fn hear_glance(&mut self) -> bool {
+        let Some(glance) = &self.glance else {
+            return false;
+        };
+        let Changed {
+            is_latest,
+            is_listed,
+        } = match glance.try_recv() {
+            Err(TryRecvError::Empty) => return false,
+            answer => answer.unwrap_or_default(),
+        };
+
+        self.glance = None;
+
+        if is_latest {
+            self.previewer.forget_source();
+            self.refresh_preview();
+        }
+
+        if is_listed {
+            // Without its worker the list says by itself that it could not be loaded.
+            let _ = self.follow_history();
+        }
+
+        is_latest || is_listed
     }
 
     /// Go on with whatever the drives have answered. Returns whether there was something.

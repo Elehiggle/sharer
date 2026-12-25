@@ -66,7 +66,6 @@ pub(super) struct Mp4Writer {
     input: Option<Queue>,
     writer: Option<JoinHandle<std::io::Result<()>>>,
     diagnostic: Option<JoinHandle<String>>,
-    /// Has no name, so that nothing stays behind if `ShareR` is killed during a recording.
     output: Option<File>,
     started: Instant,
     progress: Arc<AtomicU64>,
@@ -75,6 +74,7 @@ pub(super) struct Mp4Writer {
 
 impl Mp4Writer {
     pub(super) fn new(
+        output: File,
         dimensions: (u32, u32),
         frames_per_second: u32,
         max_bytes: u64,
@@ -84,16 +84,20 @@ impl Mp4Writer {
             .filter(|limit| *limit > 0)
             .context("MP4 recording limit must exceed the finalization reserve")?;
 
-        Self::with_limit(dimensions, frames_per_second, file_limit)
+        Self::with_limit(output, dimensions, frames_per_second, file_limit)
     }
 
-    fn with_limit(dimensions: (u32, u32), frames_per_second: u32, file_limit: u64) -> Result<Self> {
+    fn with_limit(
+        output: File,
+        dimensions: (u32, u32),
+        frames_per_second: u32,
+        file_limit: u64,
+    ) -> Result<Self> {
         recording_frame_bytes(dimensions)?;
         sharer::validate_recording_fps(frames_per_second)?;
         let executable = super::ffmpeg::find().context(
             "FFmpeg was not found; install it, place it beside ShareR, or choose WebP in Settings",
         )?;
-        let output = tempfile::tempfile().context("failed to create a temporary MP4 file")?;
         let target = output
             .try_clone()
             .context("failed to share the temporary MP4 file with FFmpeg")?;

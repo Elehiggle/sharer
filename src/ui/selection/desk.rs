@@ -61,6 +61,8 @@ pub(super) struct Desk {
     hand: Option<(usize, Point<Pixels>)>,
     aim: Aim,
     leader: Leader,
+    /// The last key that went down, until it is released. Only X11 needs it.
+    held_key: Option<String>,
     /// A frame was drawn, and the first instruction is not needed any more.
     has_begun: bool,
     /// Nothing changes on the screen between the decision and the end of the overlays.
@@ -107,6 +109,7 @@ impl Desk {
             hand: None,
             aim: Aim::default(),
             leader: Leader::Hand,
+            held_key: None,
             has_begun: false,
             is_decided: false,
             is_nothing_left: false,
@@ -128,12 +131,16 @@ impl Desk {
         self.overlays.push(screen);
 
         // What was aimed at before cannot be seen any more.
-        if self
-            .screen
-            .is_some_and(|aimed| !self.overlays.contains(&aimed))
-        {
+        if self.screen.is_some_and(|aimed| !self.is_shown(aimed)) {
             self.screen = None;
             self.aim = Aim::default();
+        }
+
+        // The mouse is still at the same place of the window.
+        if let Some((last, _)) = &mut self.hand
+            && !self.overlays.contains(last)
+        {
+            *last = screen;
         }
 
         cx.notify();
@@ -272,8 +279,12 @@ impl Desk {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        if self.is_decided || !self.is_shown(screen) {
+            return;
+        }
+
         // A frame belongs to the display on which it began.
-        if self.is_decided || self.screen != Some(screen) && self.aim.is_begun() {
+        if self.screen != Some(screen) && self.aim.is_begun() {
             return;
         }
 
@@ -299,7 +310,7 @@ impl Desk {
     }
 
     pub(super) fn press(&mut self, screen: usize, position: Point<Pixels>, cx: &mut Context<Self>) {
-        if self.is_decided {
+        if self.is_decided || !self.is_shown(screen) {
             return;
         }
 
@@ -388,21 +399,39 @@ impl Desk {
         }
     }
 
+    /// An overlay has the keyboard now, and this key was down before.
+    ///
+    /// The release of any other key went to whoever had the keyboard in the meantime.
+    pub(super) fn begin_keys(&mut self, held: Option<&str>) {
+        self.held_key = held.map(ToOwned::to_owned);
+    }
+
     pub(super) fn key(&mut self, home: usize, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        if self.is_decided {
+        let key = &event.keystroke.key;
+        // The X server repeats a key without saying so. The others do say it, and macOS never
+        // tells that a key was released that went down together with Command.
+        let is_remembered = cfg!(target_os = "linux") && self.held_key.as_ref() == Some(key);
+        let is_repeated = event.is_held || is_remembered;
+
+        self.held_key = Some(key.clone());
+
+        // One press does one thing. The next step may take something, or leave the selection.
+        if self.is_decided || is_repeated {
             return;
         }
 
-        match event.keystroke.key.as_str() {
+        match key.as_str() {
             "escape" => self.escape(cx),
             "enter" => self.enter(home, cx),
-            "space" if !event.is_held => self.space(home, cx),
+            "space" => self.space(home, cx),
             "c" => self.copy_color(cx),
             _ => {}
         }
     }
 
     pub(super) fn key_up(&mut self, event: &KeyUpEvent, cx: &mut Context<Self>) {
+        self.held_key.take_if(|key| *key == event.keystroke.key);
+
         if event.keystroke.key == "space"
             && let Some(screen) = self.screen
         {
@@ -425,7 +454,15 @@ impl Desk {
             .screens
             .iter()
             .enumerate()
-            .filter(|(screen, _)| self.overlays.contains(screen))
+            .filter(|(screen, _)| self.is_shown(*screen))
+    }
+
+    /// Whether a display has an overlay now.
+    ///
+    /// A frame that is still on the screen reports the mouse for the display that it shows.
+    /// This may be the one that its overlay has just left.
+    fn is_shown(&self, screen: usize) -> bool {
+        self.overlays.contains(&screen)
     }
 
     /// The crosshair is on this display now, and so it has left the others.
@@ -480,7 +517,8 @@ impl Desk {
     }
 
     fn take(&mut self, cx: &mut Context<Self>) {
-        let Some(screen) = self.screen else {
+        // Nobody takes something that cannot be seen.
+        let Some(screen) = self.screen.filter(|screen| self.is_shown(*screen)) else {
             return;
         };
 

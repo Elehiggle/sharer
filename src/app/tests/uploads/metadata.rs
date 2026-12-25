@@ -4,8 +4,8 @@ use super::*;
 use crate::app::{state::Unfinished, tests::support::UNSAVED};
 
 const PHOTO: &[u8] = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic taken at home";
-/// How a recording of `ShareR` begins.
-const RECORDING: &[u8] = b"\0\0\0\x20ftypisom\0\0\x02\0isomiso2";
+/// A recording of `ShareR` is built like this, with nothing but numbers and pictures.
+const RECORDING: &[u8] = b"\0\0\0\x1cftypiso5\0\0\x02\0iso5iso6mp41\0\0\0\x10mdatpictures";
 const LINK: &str = r#"{"data":{"originalName":"IMG_0001.HEIC","size":38,"link":"https://public.example/photo","deleteLink":"","expiresAt":""}}"#;
 
 fn cleaned(source: JobSource, endpoint: &str) -> Job {
@@ -77,6 +77,23 @@ fn a_photo_goes_out_with_its_metadata_only_after_a_yes() {
 }
 
 #[test]
+fn a_photo_does_not_go_to_another_address_than_at_the_question() {
+    let (mut fixture, _directory) = picked_photo("http://127.0.0.1:9/private".to_owned());
+    let desktop = &mut fixture.desktop;
+    let mut next = desktop.config().clone();
+
+    next.uploader_url = "http://127.0.0.1:9/public".to_owned();
+    desktop.apply_settings(next).unwrap();
+    desktop.answer_confirmation(true);
+
+    assert!(fixture.jobs.try_recv().is_err());
+    assert_eq!(
+        desktop.state.notice.as_ref().unwrap().text,
+        "The upload settings have changed. Start the upload again."
+    );
+}
+
+#[test]
 fn a_photo_stays_here_after_a_no_and_the_reason_is_told() {
     let (mut fixture, _directory) = picked_photo("http://127.0.0.1:9/".to_owned());
     let desktop = &mut fixture.desktop;
@@ -133,13 +150,15 @@ fn a_recording_of_sharer_needs_no_question() {
 
 #[test]
 fn another_file_in_the_place_of_a_capture_does_not_take_its_metadata_along() {
-    let video = [RECORDING, b" taken at home"].concat();
+    let video = [RECORDING, b"\0\0\0\x15udtataken at home"].concat();
 
     for (name, capture, file, reason) in [
         ("capture.png", &[1, 2, 3][..], PHOTO, "HEIC"),
         ("recording.mp4", RECORDING, &video, "MP4"),
-        // A photo in the place of a recording, as large as that.
+        // Something else in the place of a capture, and as large as that.
         ("recording.mp4", &[0; PHOTO.len()], PHOTO, "HEIC"),
+        ("recording.mp4", &vec![0; video.len()], &video, "MP4"),
+        ("capture.png", &vec![0; video.len()], &video, "MP4"),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let storage = PlatformStorage::open_in(directory.path()).unwrap();
@@ -229,7 +248,7 @@ fn a_changed_recording_goes_out_only_after_a_yes_and_still_as_that_recording() {
 }
 
 #[test]
-fn a_capture_without_a_record_is_known_by_its_size_as_well() {
+fn a_recording_without_a_record_is_known_by_its_content_as_well() {
     let video = [RECORDING, b" taken at home"].concat();
 
     for (file, stage) in [
@@ -242,7 +261,8 @@ fn a_capture_without_a_record_is_known_by_its_size_as_well() {
             config.privacy.remove_exif = true;
         });
         let path = fixture.directory.path().join("recording.mp4");
-        let size = RECORDING.len().try_into().unwrap();
+        // The size tells nothing, so it is the one of the capture in both cases.
+        let size = file.len().try_into().unwrap();
 
         std::fs::write(&path, file).unwrap();
         fixture.finish_job(ProcessedUpload {

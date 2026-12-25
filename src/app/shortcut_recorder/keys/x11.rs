@@ -104,6 +104,11 @@ impl Layout {
         )
     }
 
+    /// What a key stands for without a modifier.
+    pub(in crate::app) fn symbol(&self, key: u8) -> Option<u32> {
+        self.symbols(key).first().copied()
+    }
+
     fn symbols(&self, key: u8) -> &[u32] {
         key.checked_sub(self.first_key)
             .and_then(|index| {

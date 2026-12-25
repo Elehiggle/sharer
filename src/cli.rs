@@ -27,6 +27,7 @@ pub struct Cli {
     /// Do in the desktop app what one of its shortcuts does.
     ///
     /// Give this command to a key in the settings of your desktop if `ShareR` cannot hear it.
+    /// The settings of the app decide how it uploads, so options for one upload are refused.
     #[cfg(feature = "desktop")]
     #[arg(
         long,
@@ -34,7 +35,7 @@ pub struct Cli {
         value_name = "ACTION",
         conflicts_with_all = [
             "file", "clipboard", "screenshot", "history", "init", "uploader", "uploader_url",
-            "credential", "header",
+            "credential", "header", "json", "history_limit", "history_offset", "time", "no_copy",
         ]
     )]
     pub start: Option<Task>,
@@ -295,6 +296,9 @@ enum CliHistoryLimitError {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "desktop")]
+    use clap::{CommandFactory as _, error::ErrorKind};
+
     use super::*;
 
     #[test]
@@ -404,6 +408,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Nothing would come of an option that never reaches the desktop app.
+    #[test]
+    #[cfg(feature = "desktop")]
+    fn an_action_for_the_desktop_app_refuses_what_it_cannot_take_along() {
+        for refused in [
+            ["--time", "60"].as_slice(),
+            &["--no-copy"],
+            &["--json"],
+            &["--history-limit", "5"],
+        ] {
+            let arguments = ["ShareR", "--start", "clipboard"].iter().chain(refused);
+            let error = Cli::try_parse_from(arguments).unwrap_err();
+
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{refused:?}");
+        }
+
+        // The same is true for every option that comes later.
+        let command = Cli::command();
+        let find = |id| {
+            command
+                .get_arguments()
+                .find(|argument| argument.get_id() == id)
+        };
+        let refused = command.get_arg_conflicts_with(find("start").unwrap());
+        let taken = command
+            .get_arguments()
+            .filter(|argument| !refused.contains(argument))
+            .map(|argument| argument.get_id().as_str())
+            .collect::<Vec<_>>();
+
+        assert_eq!(taken, ["background", "renderer", "start", "require_tor"]);
     }
 
     #[test]

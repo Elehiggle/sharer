@@ -4,11 +4,15 @@ use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 
 use anyhow::{Context, Result, bail};
 
-use self::xmp::{Lengths, Rest};
+use self::xmp::{Lengths, Rest, Role};
 use super::ReadSeek;
 
 mod exif;
+mod video;
 mod xmp;
+
+pub use video::RECORDING_COVER_ID;
+pub(super) use video::tells_nothing;
 
 const MAX_MPF_IMAGES: usize = 32;
 /// Where the TIFF header of an MPF segment begins. The offsets in there count from it.
@@ -24,6 +28,8 @@ const JPEG_SCAN: u8 = 0xda;
 const JPEG_END: u8 = 0xd9;
 /// What describes a gain map in ISO 21496-1, and the curve of one from Apple.
 const ISO_GAIN_MAP: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
+/// The picture that has the gain map writes only a version behind these words.
+const ISO_VERSION_BYTES: usize = 4;
 const APPLE_CURVE: &[u8] = b"AROT\0\0";
 /// The flags in a WebP file that promise EXIF and XMP.
 const WEBP_EXIF: u8 = 0x08;
@@ -391,18 +397,8 @@ fn prepare(reader: &mut dyn ReadSeek, length: u64, format: MetadataFormat) -> Re
             let mut bytes = vec![0; usize::try_from(piece.end - piece.start)?];
 
             reader.read_exact(&mut bytes)?;
-            let (ifd, count, little) = mpf_directory(&bytes)?;
-            let has_index = (0..count).try_fold(false, |found, index| {
-                Ok::<_, anyhow::Error>(
-                    found
-                        || matches!(
-                            read_u16(&bytes, ifd + 2 + index * 12, little)?,
-                            0xb001 | 0xb002
-                        ),
-                )
-            })?;
 
-            if !has_index {
+            if !has_mpf_index(&bytes)? {
                 anyhow::ensure!(mpf.is_some(), "JPEG MP Attribute table has no MP Index");
                 validate_mpf_attributes(&bytes, references.image_count + 1)?;
                 continue;
@@ -526,24 +522,24 @@ struct Pieces {
     length: u64,
     /// Whether a WebP file keeps EXIF data that say how the picture is turned.
     has_turn: bool,
-    /// Whether a JPEG file has said that its next image is the gain map.
-    announces_gain_map: bool,
-    /// Where the next image of a JPEG file begins that stays.
-    next_image: u64,
+    /// What the first image of a JPEG file has said about its gain map.
+    announced: Announced,
+    /// Where the gain map of a JPEG file begins. It is zero as long as there is none.
+    gain_map: u64,
     /// Whether another image was in front of the gain map. It is one of those that go.
     has_gap: bool,
 }
 
 impl Pieces {
-    const fn new(format: MetadataFormat, length: u64) -> Self {
+    fn new(format: MetadataFormat, length: u64) -> Self {
         Self {
             format,
             position: 0,
             end: length,
             length,
             has_turn: false,
-            announces_gain_map: false,
-            next_image: 0,
+            announced: Announced::default(),
+            gain_map: 0,
             has_gap: false,
         }
     }
@@ -563,8 +559,8 @@ impl Pieces {
             (self.header(reader)?, PieceKind::Keep)
         } else if start == self.end {
             (self.length, PieceKind::Drop)
-        } else if start < self.next_image {
-            (self.next_image, PieceKind::Drop)
+        } else if start < self.gain_map {
+            (self.gain_map, PieceKind::Drop)
         } else {
             match self.format {
                 MetadataFormat::Jpeg => self.jpeg_piece(reader, start)?,
@@ -724,12 +720,17 @@ impl Pieces {
         if marker == JPEG_END {
             // A viewer needs the gain map. Any other image is a second one that nobody sees:
             // cameras put a preview there, which can show what was cut away from the picture.
-            let is_announced = std::mem::take(&mut self.announces_gain_map);
+            let gain_map = if self.gain_map == 0 {
+                self.announced.gain_map(reader, after_marker, self.length)?
+            } else {
+                // Another one belongs to another photo.
+                None
+            };
 
-            if let Some(gain_map) = gain_map_start(reader, after_marker, self.length)? {
-                self.next_image = gain_map;
-                self.has_gap |= gain_map > after_marker;
-            } else if !is_announced || !is_jpeg(reader, after_marker, self.length)? {
+            if let Some(gain_map) = gain_map {
+                self.gain_map = gain_map;
+                self.has_gap = gain_map > after_marker;
+            } else {
                 self.end = after_marker;
             }
 
@@ -743,11 +744,20 @@ impl Pieces {
         let kind = match marker {
             JPEG_SCAN => return Ok((scan_end(reader, end, self.length)?, PieceKind::Keep)),
 
-            0xe0..=0xef | 0xfe => match note_kind(marker, &read_segment(reader, size)?)? {
-                // It counts the images, also the one that is gone.
-                PieceKind::Mpf if self.has_gap => PieceKind::Drop,
-                kind => kind,
-            },
+            0xe0..=0xef | 0xfe => {
+                let data = read_segment(reader, size)?;
+                let kind = note_kind(marker, &data)?;
+
+                if self.gain_map == 0 {
+                    self.announced.note(start, marker, &data, &kind)?;
+                }
+
+                match kind {
+                    // It counts the images, also the one that is gone.
+                    PieceKind::Mpf if self.has_gap => PieceKind::Drop,
+                    kind => kind,
+                }
+            }
 
             _ => PieceKind::Keep,
         };
@@ -756,12 +766,73 @@ impl Pieces {
             !matches!(kind, PieceKind::Mpf) || after_marker == start + 2,
             "padded MPF marker cannot be safely rewritten"
         );
-        self.announces_gain_map |= matches!(
-            &kind,
-            PieceKind::HdrXmp { lengths, .. } if lengths.gain_map.is_some()
-        );
 
         Ok((end, kind))
+    }
+}
+
+/// What the first image of a JPEG file says about its gain map.
+#[derive(Default)]
+struct Announced {
+    /// Whether it says that it has one.
+    is_hdr: bool,
+    /// How long the gain map is.
+    length: Option<u64>,
+    /// Where the images begin that belong to it.
+    places: Vec<u64>,
+}
+
+impl Announced {
+    /// Remember what a segment of the first image says.
+    fn note(&mut self, start: u64, marker: u8, data: &[u8], kind: &PieceKind) -> Result<()> {
+        match kind {
+            PieceKind::HdrXmp { lengths, .. } => {
+                self.is_hdr = true;
+                self.length = self.length.or(lengths.gain_map);
+            }
+
+            PieceKind::Mpf => {
+                let bytes = segment(marker, data)?;
+
+                // A broken table leads to nothing. It is an error as soon as it has to change.
+                self.places = Mpf { start, bytes }.places().unwrap_or_default();
+            }
+
+            _ => self.is_hdr |= marker == 0xe2 && data.starts_with(ISO_GAIN_MAP),
+        }
+
+        Ok(())
+    }
+
+    /// Where the gain map of the first image begins, if it has one.
+    ///
+    /// Other images can lie before it, for example a preview or how far away everything is.
+    /// So can a whole HDR photo, and its gain map shows what is on that photo.
+    /// So the first image has to say that it has one. Without that no viewer looks for it.
+    /// It can also have lost its own, so the search ends where another HDR photo begins.
+    fn gain_map(
+        &self,
+        reader: &mut dyn ReadSeek,
+        mut start: u64,
+        length: u64,
+    ) -> Result<Option<u64>> {
+        while let Some(image) = Image::at(reader, start, length)? {
+            // Some programs tell of the gain map only in the picture before it.
+            let is_announced = self.length == Some(image.end - start);
+            let is_expected = self.is_hdr || self.places.contains(&start);
+
+            if is_announced || (is_expected && image.is_gain_map && !image.is_first) {
+                return Ok(Some(start));
+            }
+
+            if image.is_first {
+                break;
+            }
+
+            start = image.end;
+        }
+
+        Ok(None)
     }
 }
 
@@ -811,6 +882,8 @@ struct Image {
     end: u64,
     /// Whether it says about itself that it is a gain map.
     is_gain_map: bool,
+    /// Whether it says that it is the first image of a photo.
+    is_first: bool,
 }
 
 impl Image {
@@ -822,6 +895,8 @@ impl Image {
 
         let mut position = start + 2;
         let mut is_gain_map = false;
+        let mut has_gain_map = false;
+        let mut has_table = false;
 
         loop {
             reader.seek(SeekFrom::Start(position))?;
@@ -833,6 +908,8 @@ impl Image {
                 return Ok(Some(Self {
                     end: position,
                     is_gain_map,
+                    // A gain map can tell the version of its description once more.
+                    is_first: has_table || (has_gain_map && !is_gain_map),
                 }));
             }
 
@@ -845,35 +922,44 @@ impl Image {
             if marker == JPEG_SCAN {
                 position = scan_end(reader, position, length)?;
             } else if matches!(marker, 0xe0..=0xef | 0xfe) {
-                is_gain_map |= tells_of_gain_map(marker, &read_segment(reader, size)?)?;
+                let data = read_segment(reader, size)?;
+
+                match role(marker, &data)? {
+                    Some(Role::GainMap) => is_gain_map = true,
+                    Some(Role::Picture) => has_gain_map = true,
+                    None => {}
+                }
+
+                // A broken table counts, because nobody can tell what it leads to.
+                has_table |= marker == 0xe2
+                    && data.starts_with(b"MPF\0")
+                    && has_mpf_index(&segment(marker, &data)?).unwrap_or(true);
             }
         }
     }
 }
 
-/// Where the gain map begins, if there is one from here on.
-///
-/// Other images can lie before it, for example a preview or how far away everything is.
-fn gain_map_start(reader: &mut dyn ReadSeek, mut start: u64, length: u64) -> Result<Option<u64>> {
-    while let Some(image) = Image::at(reader, start, length)? {
-        if image.is_gain_map {
-            return Ok(Some(start));
-        }
-
-        start = image.end;
-    }
-
-    Ok(None)
-}
-
-/// Whether only a gain map has such a segment.
-fn tells_of_gain_map(marker: u8, data: &[u8]) -> Result<bool> {
+/// Which image of an HDR photo has such a segment. Most segments are in any other image as well.
+fn role(marker: u8, data: &[u8]) -> Result<Option<Role>> {
     Ok(match marker {
-        0xe1 => matches!(photo_kind(data)?, PieceKind::HdrXmp { .. }),
-        0xe2 => data.starts_with(ISO_GAIN_MAP),
-        0xea => data.starts_with(APPLE_CURVE),
-        0xfe => is_gain_map_comment(data),
-        _ => false,
+        0xe1 => match data.strip_prefix(xmp::HEADER) {
+            Some(packet) => xmp::role(packet)?,
+            None => None,
+        },
+
+        0xe2 => data.strip_prefix(ISO_GAIN_MAP).map(|numbers| {
+            if numbers.len() > ISO_VERSION_BYTES {
+                Role::GainMap
+            } else {
+                Role::Picture
+            }
+        }),
+
+        0xea if data.starts_with(APPLE_CURVE) => Some(Role::GainMap),
+
+        0xfe if is_gain_map_comment(data) => Some(Role::GainMap),
+
+        _ => None,
     })
 }
 
@@ -1182,6 +1268,15 @@ impl Mpf {
             self.start + u64::try_from(MPF_TIFF)? + u64::from(offset)
         })
     }
+
+    /// Where all the images begin that the table leads to.
+    fn places(&self) -> Result<Vec<u64>> {
+        let (offset, count, little) = mpf_entries(&self.bytes)?;
+
+        (0..count)
+            .map(|index| self.image_start(offset + index * 16, little))
+            .collect()
+    }
 }
 
 /// Write the new places and lengths of the images that stay into the table.
@@ -1268,6 +1363,19 @@ fn shorten_mpf(bytes: &mut [u8], images: usize) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Whether an MPF segment has the table of all images.
+///
+/// Only that of the first image has it. The others only tell their number.
+fn has_mpf_index(bytes: &[u8]) -> Result<bool> {
+    let (ifd, count, little) = mpf_directory(bytes)?;
+
+    (0..count).try_fold(false, |found, index| {
+        let tag = read_u16(bytes, ifd + 2 + index * 12, little)?;
+
+        Ok(found || matches!(tag, 0xb001 | 0xb002))
+    })
 }
 
 fn mpf_directory(bytes: &[u8]) -> Result<(usize, usize, bool)> {

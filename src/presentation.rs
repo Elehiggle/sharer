@@ -275,6 +275,18 @@ mod tests {
         assert_eq!(display_shortcut("Hyper"), "Hyper");
     }
 
+    /// Other tests take their words from here, so they do not notice a wrong one.
+    #[test]
+    fn every_system_has_its_own_words() {
+        let words = [COMPUTER, TRAY, ENTER];
+
+        if cfg!(target_os = "macos") {
+            assert_eq!(words, ["Mac", "menu bar", "Return"]);
+        } else {
+            assert_eq!(words, ["PC", "tray", "Enter"]);
+        }
+    }
+
     #[test]
     fn every_platform_reads_the_names_of_its_own_keyboard() {
         let everywhere = |value| {

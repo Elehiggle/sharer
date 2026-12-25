@@ -5,13 +5,17 @@ ShareR itself is available under the MIT License, see LICENSE.
 This file covers the toolkit that draws the desktop app, the code of other projects
 inside that toolkit, and every library whose license asks for a notice of its own. Of
 these, the headless build contains only the library in section 4 and some of those in
-section 6. Section 7 is about a program that ShareR can download, but does not contain.
+sections 6 and 8. Section 7 is about a program that ShareR can download, but does not
+contain.
 
 This is not a list of everything that is compiled into ShareR. All other Rust crates are
 available under the MIT License or the Apache License 2.0, whose texts are below, or under
 a license that asks for no notice beside a program. Cargo.lock in the source repository
 names every crate and its version, and each crate brings its license in its source code.
-SQLite, which one of them contains, is in the public domain.
+Section 8 has the copyright lines that stand in the license files of these crates. A
+single source file can name more holders: section 6 has some of these, and the source code
+of the crates has all of them. SQLite, which one of the crates contains, is in the public
+domain.
 
 Separate files hold the licenses of the bundled fonts and icons:
 ARCHIVO-OFL.txt (assets/fonts/OFL.txt in the source repository) and
@@ -40,7 +44,7 @@ Crates: gpui-kit, gpui-base, gpui-component, gpui-component-macros, gpui-kit-ass
 2. CODE OF OTHER PROJECTS INSIDE THE TOOLKIT
 --------------------------------------------------------------------------------
 
-The indented lines are the notices as the toolkit carries them. Where such a notice names
+The indented lines are the notices as the toolkit, or a crate that it uses, carries them. Where such a notice names
 no copyright holder, the text below it says what the project itself states.
 
 Slug, glyph coverage in the shaders (gpui_renderer_wgpu, gpui_renderer_d3d11,
@@ -105,6 +109,15 @@ winit, refresh rate on X11 (gpui_platform_linux). Apache License 2.0.
     https://docs.rs/winit/0.29.11/src/winit/platform_impl/linux/x11/monitor.rs.html#103-111
 
 The winit project names its authors as "The winit contributors, Pierre Krieger".
+
+Plasma Wayland Protocols, blur behind windows on KDE Plasma (gpui_platform_linux). The
+code for it is generated from blur.xml in the crate wayland-protocols-plasma. The crate is
+under the MIT License, but this file says:
+
+    SPDX-FileCopyrightText: 2015 Martin Gräßlin
+    SPDX-FileCopyrightText: 2015 Marco Martin
+
+    SPDX-License-Identifier: LGPL-2.1-or-later
 
 xim-rs, input methods on X11 (zed-xim, zed-xim-ctext, zed-xim-parser). MIT License.
 
@@ -218,6 +231,37 @@ Crates: futures-channel
 
     Copyright (c) 2010-2011 Dmitry Vyukov. All rights reserved.
 
+color_quant, the colors of GIF pictures. MIT License, and other terms for the algorithm
+NeuQuant in it. They are below too.
+
+Crates: color_quant
+
+    Copyright (c) 2014 The Piston Developers
+    Copyright (c) 1994 Anthony Dekker
+
+xkbcommon, the keyboard on Linux. MIT License, also for what comes from Oracle, and other
+terms for the rest of the names of keys in src/xkb/keysyms.rs. They are below too.
+
+Crates: xkbcommon
+
+    Copyright (c) 1991, Oracle and/or its affiliates. All rights reserved.
+    Copyright 1987, 1994, 1998 The Open Group
+    Copyright 1987, 1998 The Open Group
+    Copyright 1988, 1998 The Open Group
+    Copyright 1991, 1998 The Open Group
+    Copyright 1987 by Digital Equipment Corporation, Maynard, Massachusetts
+    Copyright 1988 by Digital Equipment Corporation, Maynard, Massachusetts.
+    All Rights Reserved
+
+memoffset, places of values in memory, and is-wsl, which finds out whether ShareR runs in
+the Windows Subsystem for Linux. MIT License. These lines stand in src/raw_field.rs of the
+first one and in src/lib.rs of the second one.
+
+Crates: is-wsl, memoffset
+
+    Copyright (c) 2020 Gilad Naaman, Ralf Jung
+    Copyright (c) 2015 Siyu Wang
+
 libm, mathematics. MIT License, and BSD 2-Clause License for src/math/exp2.rs and
 src/math/exp2f.rs.
 
@@ -285,12 +329,15 @@ zerofrom, zerotrie, zerovec
     Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
     ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 
-unicode-ident, characters of identifiers. Apache License 2.0 or MIT License, and Unicode
-License for its tables.
+unicode-ident, characters of identifiers, and regex-syntax, classes of characters. Apache
+License 2.0 or MIT License, and Unicode License for their tables.
 
-Crates: unicode-ident
+Crates: regex-syntax, unicode-ident
 
+    Copyright © 1991-2018 Unicode, Inc. All rights reserved.
     Copyright © 1991-2023 Unicode, Inc.
+
+The license of regex-syntax is an older version of the Unicode License with the same terms.
 
 ring, cryptography. ISC License for its own code, and Apache License 2.0 for the code from
 BoringSSL.
@@ -329,11 +376,355 @@ application data folder. ShareR needs a build with libx264, and such builds are 
 the GNU General Public License.
 
 --------------------------------------------------------------------------------
+8. ALL OTHER COPYRIGHT LINES
+--------------------------------------------------------------------------------
+
+The license files of the crates in ShareR have these lines too. The last ones, which begin
+with the name of a crate, are about crates that are only available under the MIT License
+and have no such line. They name the authors that the crate states, or else the place that
+it comes from.
+
+    (C) 2019 Daniel Henry-Mantilla <daniel.henry.mantilla@gmail.com>
+    (C) 2020 Tomasz "Soveu" Marx
+    (C) 2024 Trifecta Tech Foundation
+    Copyright (C) Jonas Schievink <jonasschievink@gmail.com>
+    Copyright (c) 2010 The Rust Project Developers
+    Copyright (c) 2012-2013 Mozilla Foundation
+    Copyright (c) 2013 James Miller <james@aatch.net>
+    Copyright (c) 2013-2014 The Rust Project Developers.
+    Copyright (c) 2013-2016 The rust-url developers
+    Copyright (c) 2013-2025 The rust-url developers
+    Copyright (c) 2014 Alex Crichton
+    Copyright (c) 2014 Carl Lerche and other MIO contributors
+    Copyright (c) 2014 Chris Wong
+    Copyright (c) 2014 Mathijs van de Nes
+    Copyright (c) 2014 Paho Lurie-Gregg
+    Copyright (c) 2014 PistonDevelopers
+    Copyright (c) 2014 Sean McArthur
+    Copyright (c) 2014 The Rust Project Developers
+    Copyright (c) 2014 The html5ever Project Developers
+    Copyright (c) 2014 The rusqlite developers
+    Copyright (c) 2014, Kang Seonghoon.
+    Copyright (c) 2014-2019 Geoffroy Couprie
+    Copyright (c) 2014-2020 Optimal Computing (NZ) Ltd
+    Copyright (c) 2014-2022 Steven Fackler, Yuki Okushi
+    Copyright (c) 2014-2026 Alex Crichton
+    Copyright (c) 2014-2026 Sean McArthur
+    Copyright (c) 2015 Alice Maz
+    Copyright (c) 2015 Andrew Gallant
+    Copyright (c) 2015 Austin Bonander
+    Copyright (c) 2015 Carl Lerche + nix-rust Authors
+    Copyright (c) 2015 Dan Burkert
+    Copyright (c) 2015 Danny Guo
+    Copyright (c) 2015 Elinor Berger
+    Copyright (c) 2015 François Bernier
+    Copyright (c) 2015 Gerd Zellweger
+    Copyright (c) 2015 Jonathan Reem
+    Copyright (c) 2015 Keegan McAllister
+    Copyright (c) 2015 Steven Allen
+    Copyright (c) 2015 Steven Fackler
+    Copyright (c) 2015 The Gimli Developers
+    Copyright (c) 2015 The Rust Project Developers
+    Copyright (c) 2015 The quick-error Developers
+    Copyright (c) 2015 The rust-float-ord Developers
+    Copyright (c) 2015 The rust-openssl-verify Developers
+    Copyright (c) 2015 Victor Berger
+    Copyright (c) 2015 fangyuanziti
+    Copyright (c) 2015 nwin
+    Copyright (c) 2015 steffengy
+    Copyright (c) 2015-2018 Vlad Filippov
+    Copyright (c) 2015-2020 The rust-hex Developers
+    Copyright (c) 2015-2021 David Henningsson, and other contributors.
+    Copyright (c) 2015-2025 Sean McArthur
+    Copyright (c) 2016 ASH
+    Copyright (c) 2016 Alex Crichton
+    Copyright (c) 2016 Amanieu d'Antras
+    Copyright (c) 2016 Anthony Ramine
+    Copyright (c) 2016 Artyom Pavlov
+    Copyright (c) 2016 Jelte Fennema
+    Copyright (c) 2016 Joe Wilm
+    Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
+    Copyright (c) 2016 Markus Westerlind
+    Copyright (c) 2016 Philipp Korber
+    Copyright (c) 2016 Philipp Oppermann
+    Copyright (c) 2016 PistonDevelopers
+    Copyright (c) 2016 Remi Thebault <remi.thebault@gmail.com>
+    Copyright (c) 2016 The Rust Project Developers
+    Copyright (c) 2016 The fallible-streaming-iterator Developers
+    Copyright (c) 2016 The rust-native-tls Developers
+    Copyright (c) 2016 Titus Wormer <tituswormer@gmail.com>
+    Copyright (c) 2016, Joseph Birr-Pixton <jpixton@gmail.com>
+    Copyright (c) 2016-2018 The gimli Developers
+    Copyright (c) 2016-2019 Ulrik Sverdrup "bluss" and scopeguard developers
+    Copyright (c) 2016-2021 Diggory Blake, and other contributors.
+    Copyright (c) 2016-2023 Rémi Thebault <@rtbo> and many others
+    Copyright (c) 2016-2025 RustCrypto Developers
+    Copyright (c) 2016-2026 Sean McArthur
+    Copyright (c) 2016-2026 The RustCrypto Project Developers
+    Copyright (c) 2017 Aaron Hancock
+    Copyright (c) 2017 Andrew Gallant
+    Copyright (c) 2017 Artyom Pavlov
+    Copyright (c) 2017 Emilio Cobos Álvarez
+    Copyright (c) 2017 Frommi
+    Copyright (c) 2017 Gilad Naaman
+    Copyright (c) 2017 Hendrik Sollich
+    Copyright (c) 2017 Jorge Aparicio
+    Copyright (c) 2017 Maiddog
+    Copyright (c) 2017 Nikolai Vazquez
+    Copyright (c) 2017 Pyfisch
+    Copyright (c) 2017 Robert Grosse
+    Copyright (c) 2017 Sean McArthur
+    Copyright (c) 2017 The Tokio Authors
+    Copyright (c) 2017 The foreign-types Developers
+    Copyright (c) 2017 Victor Brekenfeld
+    Copyright (c) 2017 arc-swap developers
+    Copyright (c) 2017 http-rs authors
+    Copyright (c) 2017 quininer kel
+    Copyright (c) 2017 tokio-jsonrpc developers
+    Copyright (c) 2017-2020 The Rust Project Developers
+    Copyright (c) 2017-2021 qDot
+    Copyright (c) 2017-2023 Maik Klein, Maja Kądziołka
+    Copyright (c) 2017-2024 oyvindln
+    Copyright (c) 2017-2025 RustCrypto Developers
+    Copyright (c) 2018 Akash Kurdekar
+    Copyright (c) 2018 Artyom Pavlov
+    Copyright (c) 2018 Ashley Mannix, Christopher Armstrong, Dylan DPC, Hunar Roop Kahlon
+    Copyright (c) 2018 Carl Lerche
+    Copyright (c) 2018 Jorge Aparicio
+    Copyright (c) 2018 PistonDevelopers
+    Copyright (c) 2018 Raph Levien
+    Copyright (c) 2018 Reizner Evgeniy
+    Copyright (c) 2018 Sam Rijs, Alex Crichton and contributors
+    Copyright (c) 2018 Stephane Raux
+    Copyright (c) 2018 The Servo Project Developers
+    Copyright (c) 2018 Tom Kaitchuck
+    Copyright (c) 2018 Victor Berger
+    Copyright (c) 2018 Wez Furlong
+    Copyright (c) 2018 Yevhenii Reizner
+    Copyright (c) 2018 directories-rs contributors
+    Copyright (c) 2018 diwic
+    Copyright (c) 2018 pyros2097
+    Copyright (c) 2018-2019 Andrew Gallant
+    Copyright (c) 2018-2019 Sean McArthur
+    Copyright (c) 2018-2019 dirs-rs contributors
+    Copyright (c) 2018-2021 RustCrypto Developers
+    Copyright (c) 2018-2022 RustCrypto Developers
+    Copyright (c) 2018-2023 Sean McArthur
+    Copyright (c) 2018-2023 The RustCrypto Project Developers
+    Copyright (c) 2018-2024 The RustCrypto Project Developers
+    Copyright (c) 2018-2024 The rust-random Project Developers
+    Copyright (c) 2018-2025 The RustCrypto Project Developers
+    Copyright (c) 2018-2025 The rust-random Project Developers
+    Copyright (c) 2018-2026 The Rand Project Developers
+    Copyright (c) 2018-2026 The RustCrypto Project Developers
+    Copyright (c) 2018-2026 The rust-random Project Developers
+    Copyright (c) 2019 Carl Lerche
+    Copyright (c) 2019 Colin Rothfels
+    Copyright (c) 2019 Daniel "Lokathor" Gee.
+    Copyright (c) 2019 Daniel Henry-Mantilla <daniel.henry.mantilla@gmail.com>
+    Copyright (c) 2019 Embark Studios
+    Copyright (c) 2019 Fontations Developers
+    Copyright (c) 2019 Graham Esau
+    Copyright (c) 2019 Ivan Molodetskikh
+    Copyright (c) 2019 Kornel
+    Copyright (c) 2019 Manish Goregaokar
+    Copyright (c) 2019 Nick Fitzgerald, 2021 Yuki Okushi
+    Copyright (c) 2019 Osspial
+    Copyright (c) 2019 Peter Glotfelty
+    Copyright (c) 2019 Reizner Evgeniy
+    Copyright (c) 2019 The Crossbeam Project Developers
+    Copyright (c) 2019 The CryptoCorrosion Contributors
+    Copyright (c) 2019 Tokio Contributors
+    Copyright (c) 2019 Tower Contributors
+    Copyright (c) 2019 Yevhenii Reizner
+    Copyright (c) 2019-2021 Tower Contributors
+    Copyright (c) 2019-2026 Sean McArthur & Hyper Contributors
+    Copyright (c) 2019-2026 The RustCrypto Project Developers
+    Copyright (c) 2020 Andrew D. Straw
+    Copyright (c) 2020 Ashish Myles and contributors
+    Copyright (c) 2020 Bilal Elmoussaoui
+    Copyright (c) 2020 Chad Brokaw
+    Copyright (c) 2020 Frommi
+    Copyright (c) 2020 Nicolas Silva
+    Copyright (c) 2020 Osspial
+    Copyright (c) 2020 Samuele Esposito
+    Copyright (c) 2020 Soveu
+    Copyright (c) 2020 Yevhenii Reizner
+    Copyright (c) 2020 Yoshua Wuyts
+    Copyright (c) 2020 Yoshua Wuyts, Stjepan Glavina & Zeeshan Ali Khan
+    Copyright (c) 2020-2021 Joshua Barretto
+    Copyright (c) 2020-2026 The RustCrypto Project Developers
+    Copyright (c) 2021 1Password
+    Copyright (c) 2021 Longbridge
+    Copyright (c) 2021 Orson Peters <orsonpeters@gmail.com>
+    Copyright (c) 2021 Riey
+    Copyright (c) 2021 Scallop Ye
+    Copyright (c) 2021 Tauri Apps Contributors
+    Copyright (c) 2021 Traverse Research B.V.
+    Copyright (c) 2021 sarah
+    Copyright (c) 2021-2026 RustCrypto Developers
+    Copyright (c) 2022 1Password
+    Copyright (c) 2022 Artyom Pavlov
+    Copyright (c) 2022 Bartłomiej Maryńczak
+    Copyright (c) 2022 Bilal Elmoussaoui, Sophie Herold, Maximiliano Sandoval, Dhanuka Warusadura
+    Copyright (c) 2022 Eyal Kalderon
+    Copyright (c) 2022 Ivan Smirnov
+    Copyright (c) 2022 System76
+    Copyright (c) 2022 Tait Hoyem <tait@tait.tech>
+    Copyright (c) 2022 The Arboard contributors
+    Copyright (c) 2022 Titus Wormer <tituswormer@gmail.com>
+    Copyright (c) 2022 Yevhenii Reizner
+    Copyright (c) 2022 sarah
+    Copyright (c) 2022-2022 Tauri Programme within The Commons Conservancy
+    Copyright (c) 2022-2023 John Nunley
+    Copyright (c) 2022-2025 The RustCrypto Project Developers
+    Copyright (c) 2022-2026 The RustCrypto Project Developers
+    Copyright (c) 2023 Dirkjan Ochtman <dirkjan@ochtman.nl>
+    Copyright (c) 2023 Kirill Chibisov
+    Copyright (c) 2023 Nathan Vegdahl
+    Copyright (c) 2023 NiiightmareXD
+    Copyright (c) 2023 Notify Contributors
+    Copyright (c) 2023 Per Johansson, Svt Labs
+    Copyright (c) 2023 Sean Larkin
+    Copyright (c) 2023 The Rust Project Developers
+    Copyright (c) 2023 dAxpeDDa
+    Copyright (c) 2023-2025 Sean McArthur
+    Copyright (c) 2023-2026 The RustCrypto Project Developers
+    Copyright (c) 2024 Mullvad VPN AB
+    Copyright (c) 2024 Orson Peters
+    Copyright (c) 2024 Robert Bastian
+    Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
+    Copyright (c) 2025 Alice Maz, Marshall Pierce
+    Copyright (c) 2025-2026 The RustCrypto Project Developers
+    Copyright (c) 2026 Per Johansson
+    Copyright (c) 2026 The gfx-rs developers
+    Copyright (c) 2026 Zeeshan Ali Khan & zcheapstr contributors
+    Copyright (c) 2026 Zeeshan Ali Khan & zgvariant contributors
+    Copyright (c) 2026 Zeeshan Ali Khan & zocket contributors
+    Copyright (c) 2026 Zeeshan Ali Khan & zruntime contributors
+    Copyright (c) HarfBuzz developers
+    Copyright (c) HeroicKatora 2020
+    Copyright (c) Individual contributors
+    Copyright (c) Radzivon Bartoshyk. All rights reserved.
+    Copyright (c) The Rodio Project Contributors
+    Copyright (c) The Rust Project Developers
+    Copyright (c) The rust-url developers
+    Copyright (c) Tokio Contributors
+    Copyright (c) Ulrik Sverdrup "bluss" 2015-2023
+    Copyright (c) [2021] [Marvin Countryman]
+    Copyright (c) zune-image developers
+    Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC
+    Copyright 2011-2017 Google Inc. 2013 Jack Lloyd 2013-2014 Steven Fackler
+    Copyright 2012-2016 The Rust Project Developers.
+    Copyright 2013 The Servo Project Developers.
+    Copyright 2013-2014 RAD Game Tools and Valve Software
+    Copyright 2014 Austin Bonander
+    Copyright 2014 Paho Lurie-Gregg
+    Copyright 2014-2020 The Rust Project Developers
+    Copyright 2015-2020 the fiat-crypto authors (see the AUTHORS file)
+    Copyright 2016 Maik Klein
+    Copyright 2016 Manuel Reinhardt
+    Copyright 2016 Philipp Korber
+    Copyright 2016 Sean McArthur
+    Copyright 2016-2026 Frank Denis.
+    Copyright 2017 Juniper Networks, Inc.
+    Copyright 2017 http-rs authors
+    Copyright 2017 quininer kel
+    Copyright 2017 the Resvg Authors
+    Copyright 2017-2023 Maik Klein, Maja Kądziołka
+    Copyright 2018 Developers of the Rand project
+    Copyright 2019 Colin Rothfels
+    Copyright 2019 Daniel Henry-Mantilla <daniel.henry.mantilla@gmail.com>
+    Copyright 2019 Fontations Developers
+    Copyright 2019 Jeffrey Parsons
+    Copyright 2019 The CryptoCorrosion Contributors
+    Copyright 2019 The Fuchsia Authors.
+    Copyright 2019 YesLogic Pty. Ltd.
+    Copyright 2019 as-raw-xcb-connection Contributers
+    Copyright 2019 x11rb Contributers
+    Copyright 2019-2022 Jeff Parsons, and [contributors](https://github.com/jeffparsons/rangemap/contributors)
+    Copyright 2020 Andrew Straw
+    Copyright 2020 Nicolas Silva
+    Copyright 2020 Tomasz "Soveu" Marx
+    Copyright 2020 Yoshua Wuyts
+    Copyright 2021 The Unicode-rs Developers
+    Copyright 2021 Traverse Research B.V.
+    Copyright 2022-2023 John Nunley
+    Copyright 2023 Dirkjan Ochtman
+    Copyright 2023 Notify Contributors
+    Copyright 2023 The Fuchsia Authors
+    Copyright 2023 dAxpeDDa
+    Copyright 2024 Radzivon Bartoshyk
+    Copyright 2024 nashaofu
+    Copyright The pipewire-rs Contributors.
+    Copyright [2015] [Dan Burkert]
+    Copyright © 1993,2004 Sun Microsystems or
+    Copyright © 2003-2009 Bruce D. Evans or
+    Copyright © 2003-2009 Steven G. Kargl or
+    Copyright © 2003-2011 David Schultz or
+    Copyright © 2005-2020 Rich Felker, et al.
+    Copyright © 2008 Stephen L. Moshier or
+    Copyright © 2008-2013 Kristian Høgsberg
+    Copyright © 2010-2013 Intel Corporation
+    Copyright © 2013 Jasper St. Pierre
+    Copyright © 2013 Rafael Antognolli
+    Copyright © 2014 Jason Ekstrand
+    Copyright © 2014 Jonas Ådahl
+    Copyright © 2014-2015 Collabora, Ltd.
+    Copyright © 2015 Red Hat Inc.
+    Copyright © 2017-2018 Arm Limited
+    Copyright © 2021 The pdf-rs contributers.
+    Copyright © `2015` `Sebastian Thiel`
+    atk-sys: The gtk-rs Project Developers
+    atk: The gtk-rs Project Developers
+    block2: Mads Marquart
+    cairo-rs: The gtk-rs Project Developers
+    cairo-sys-rs: The gtk-rs Project Developers
+    cookie-factory: Geoffroy Couprie, Pierre Chifflier
+    drm-ffi: Tyler Slabinski
+    drm-fourcc: Daniel Franklin
+    drm-sys: Tyler Slabinski
+    drm: Tyler Slabinski, Victoria Brekenfeld
+    endi: Zeeshan Ali Khan
+    gbm-sys: Drakulix (Victor Brekenfeld)
+    gdk-pixbuf-sys: The gtk-rs Project Developers
+    gdk-pixbuf: The gtk-rs Project Developers
+    gdk-sys: The gtk-rs Project Developers
+    gdk: The gtk-rs Project Developers
+    gio-sys: The gtk-rs Project Developers
+    gio: The gtk-rs Project Developers
+    glib-sys: The gtk-rs Project Developers
+    glib: The gtk-rs Project Developers
+    gobject-sys: The gtk-rs Project Developers
+    gtk-sys: The gtk-rs Project Developers
+    gtk: The gtk-rs Project Developers
+    harfrust: https://github.com/harfbuzz/harfrust
+    objc-sys: Mads Marquart
+    objc2-app-kit: https://github.com/madsmtm/objc2
+    objc2-encode: Mads Marquart
+    objc2-foundation: https://github.com/madsmtm/objc2
+    objc2: Mads Marquart
+    objc2: Steven Sheldon, Mads Marquart
+    os_pipe: Jack O'Connor
+    pango-sys: The gtk-rs Project Developers
+    pango: The gtk-rs Project Developers
+    pulp-wasm-simd-flag: sarah quiñones
+    rust-i18n-support: https://github.com/longbridge/rust-i18n
+    seahash: ticki, Tom Almeida
+    taffy: Alice Cecile, Johnathan Kelley, Nico Burns
+    winnow: https://github.com/winnow-rs/winnow
+    zbus-lockstep: Luuk van der Duim, Tait Hoyem
+    zed-xim-ctext: Riey
+    zed-xim-parser: Riey
+    zmij: David Tolnay
+    zvariant_utils: Zeeshan Ali Khan, turbocooler
+
+--------------------------------------------------------------------------------
 MIT LICENSE
 --------------------------------------------------------------------------------
 
 These terms apply, with the copyright lines above, to everything in sections 2 and 6 that
-is marked "MIT License".
+is marked "MIT License", and to the crates of section 8 that are available under it.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -487,6 +878,88 @@ DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
 THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+--------------------------------------------------------------------------------
+TERMS OF NEUQUANT IN COLOR_QUANT
+--------------------------------------------------------------------------------
+
+NeuQuant Neural-Net Quantization Algorithm
+------------------------------------------
+
+Copyright (c) 1994 Anthony Dekker
+
+NEUQUANT Neural-Net quantization algorithm by Anthony Dekker, 1994.
+See "Kohonen neural networks for optimal colour quantization"
+in "Network: Computation in Neural Systems" Vol. 5 (1994) pp 351-367.
+for a discussion of the algorithm.
+See also  http://members.ozemail.com.au/~dekker/NEUQUANT.HTML
+
+Any party obtaining a copy of these files from the author, directly or
+indirectly, is granted, free of charge, a full and unrestricted irrevocable,
+world-wide, paid up, royalty-free, nonexclusive right and license to deal
+in this software and documentation files (the "Software"), including without
+limitation the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons who receive
+copies from any such party to do so, with the only requirement being
+that this copyright notice remain intact.
+
+--------------------------------------------------------------------------------
+TERMS OF THE NAMES OF KEYS IN XKBCOMMON
+--------------------------------------------------------------------------------
+
+These terms apply, with the copyright lines above, to the names that come from The Open
+Group:
+
+Permission to use, copy, modify, distribute, and sell this software and its
+documentation for any purpose is hereby granted without fee, provided that
+the above copyright notice appear in all copies and that both that
+copyright notice and this permission notice appear in supporting
+documentation.
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE OPEN GROUP BE LIABLE FOR ANY CLAIM, DAMAGES OR
+OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE.
+
+Except as contained in this notice, the name of The Open Group shall
+not be used in advertising or otherwise to promote the sale, use or
+other dealings in this Software without prior written authorization
+from The Open Group.
+
+These terms apply, with the copyright lines above, to the names that come from Digital
+Equipment Corporation. Two of its three notices name only Digital in the condition, and
+do not have the last paragraph:
+
+Permission to use, copy, modify, and distribute this software and its
+documentation for any purpose and without fee is hereby granted,
+provided that the above copyright notice appear in all copies and that
+both that copyright notice and this permission notice appear in
+supporting documentation, and that the names of Hewlett Packard
+or Digital not be
+used in advertising or publicity pertaining to distribution of the
+software without specific, written prior permission.
+
+DIGITAL DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE, INCLUDING
+ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS, IN NO EVENT SHALL
+DIGITAL BE LIABLE FOR ANY SPECIAL, INDIRECT OR CONSEQUENTIAL DAMAGES OR
+ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS
+SOFTWARE.
+
+HEWLETT-PACKARD MAKES NO WARRANTY OF ANY KIND WITH REGARD
+TO THIS SOFWARE, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE.  Hewlett-Packard shall not be liable for errors
+contained herein or direct, indirect, special, incidental or
+consequential damages in connection with the furnishing,
+performance, or use of this material.
 
 --------------------------------------------------------------------------------
 ISC LICENSE

@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::{
     MetadataStays, UploadTarget,
-    secrets::hide_deletions,
+    secrets::{HIDDEN, hide_deletions},
     transfer::{Unanswered, error_chain},
 };
 
@@ -168,8 +168,12 @@ impl UploadTarget {
     fn readable(&self, answer: &str) -> String {
         let answer = answer.trim();
         let text = if let Ok(mut answer) = serde_json::from_str::<Value>(answer) {
-            hide_deletions(&mut answer);
-            self.without_keys(&explanation(&answer).unwrap_or_else(|| answer.to_string()))
+            let Some(deletions) = hide_deletions(&mut answer) else {
+                return HIDDEN.to_owned();
+            };
+            let text = explanation(&answer).unwrap_or_else(|| answer.to_string());
+
+            self.without_keys(&text, &deletions)
         } else {
             // A secret can look like markup.
             without_markup(&self.without_secrets(answer))

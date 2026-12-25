@@ -1,5 +1,7 @@
 use std::path::Path;
 
+#[cfg(unix)]
+use rustix::process::{WaitId, WaitIdOptions, waitid};
 use sharer::{
     history::HistoryEntry,
     upload::{UploadPayload, UploaderKind},
@@ -297,4 +299,80 @@ fn leaving_the_overlay_without_a_window_returns_to_the_latest_result() {
 
     leave_overlay(&mut fixture);
     assert_eq!(*fixture.desktop.state.status, *welcome);
+}
+
+/// The shortcut can come between the choice and the next look at the tool.
+#[cfg(unix)]
+#[test]
+fn a_program_that_has_ended_by_itself_is_not_withdrawn_any_more() {
+    let directory = tempfile::tempdir().unwrap();
+    let sign = directory.path().join("process");
+    let mut tool = Command::new("sh");
+
+    tool.args([
+        "-c",
+        "echo $$ > \"$0.new\"; mv \"$0.new\" \"$0\"; sleep 0.1",
+    ])
+    .arg(&sign);
+
+    let (open, withdrawn) = mpsc::channel::<()>();
+    let hand = std::thread::spawn(move || {
+        while !sign.exists() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let process = std::fs::read_to_string(sign).unwrap();
+        let process = Pid::from_raw(process.trim().parse().unwrap()).unwrap();
+
+        // It only looks. Whoever has started the program still has to hear of its end.
+        let _ = waitid(
+            WaitId::Pid(process),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        );
+
+        drop(open);
+    });
+    let output = run_until_withdrawn(&mut tool, &withdrawn).unwrap();
+
+    hand.join().unwrap();
+    assert!(output.is_some_and(|output| output.status.success()));
+}
+
+/// The selection tool of macOS stays on the screen until its process ends.
+#[cfg(unix)]
+#[test]
+fn a_program_that_nobody_waits_for_any_more_is_ended() {
+    let (_open, withdrawn) = mpsc::channel();
+    let mut tool = Command::new("sh");
+    let output = run_until_withdrawn(tool.args(["-c", "echo no display >&2"]), &withdrawn)
+        .unwrap()
+        .unwrap();
+
+    assert!(output.status.success());
+    assert_eq!(output.stderr, b"no display\n");
+
+    // The second one does not listen to the signal.
+    for habit in ["", "trap '' INT;"] {
+        let directory = tempfile::tempdir().unwrap();
+        let sign = directory.path().join("running");
+        let mut tool = Command::new("sh");
+
+        tool.args(["-c", &format!("{habit} : > \"$0\"; exec sleep 60")])
+            .arg(&sign);
+
+        let (open, withdrawn) = mpsc::channel();
+        let hand = std::thread::spawn(move || {
+            while !sign.exists() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            drop(open);
+        });
+        let start = Instant::now();
+        let output = run_until_withdrawn(&mut tool, &withdrawn).unwrap();
+
+        hand.join().unwrap();
+        assert!(output.is_none(), "{habit}");
+        assert!(start.elapsed() < Duration::from_secs(30), "{habit}");
+    }
 }

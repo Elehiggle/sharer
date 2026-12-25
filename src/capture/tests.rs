@@ -225,6 +225,27 @@ mod regions {
     }
 
     #[test]
+    fn a_chosen_region_belongs_to_the_display_as_it_was() {
+        let screen = |origin| CapturedScreen::from_preview(RgbaImage::new(100, 60), origin);
+        let region = NormalizedRegion::new([0.1, 0.5, 0.2, 0.2]);
+        let chosen = screen((100, 0)).chosen_region(region).unwrap();
+        let display = |x, width| DesktopBounds {
+            x,
+            y: 0,
+            width,
+            height: 60,
+        };
+
+        assert_eq!(chosen.region().x(), 110);
+        assert!(chosen.is_on(display(100, 100)));
+
+        // The region is inside of these as well, but at another place than before.
+        assert!(!chosen.is_on(display(0, 200)));
+        assert!(!chosen.is_on(display(100, 160)));
+        assert!(!chosen.is_on(display(90, 100)));
+    }
+
+    #[test]
     fn hover_chooses_first_topmost_overlapping_window() {
         let top = [0.2, 0.2, 0.4, 0.4];
         let windows = [

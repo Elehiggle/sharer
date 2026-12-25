@@ -65,8 +65,13 @@ pub(super) struct UploadCancelled;
 
 /// Everything was sent, and no usable answer came back.
 #[derive(Debug, thiserror::Error)]
-#[error("the host may have the file, but sent no link")]
-pub(super) struct Unanswered(#[source] anyhow::Error);
+pub(super) enum Unanswered {
+    #[error("the host may have the file, but sent no link")]
+    NoLink(#[source] anyhow::Error),
+    /// The public link is the deletion link, so nobody may get it.
+    #[error("the host has the file, but its only link would also delete it")]
+    OnlyDeletionLink,
+}
 
 /// The host has answered that it does not keep the file.
 #[derive(Clone, Copy, Debug, thiserror::Error)]
@@ -90,13 +95,11 @@ pub fn is_upload_unanswered(error: &(dyn std::error::Error + 'static)) -> bool {
 /// The address is left out: a server of one's own can carry a key in it.
 pub(super) fn interrupted(error: reqwest::Error) -> anyhow::Error {
     let error = error.without_url();
-
-    if error.is_timeout() {
-        return silent();
-    }
-
+    // A connection that takes too long is also a timeout, but nobody was there to answer.
     let words = if error.is_connect() {
         "the host could not be reached"
+    } else if error.is_timeout() {
+        return silent();
     } else {
         "the connection was interrupted"
     };
@@ -153,10 +156,10 @@ impl Transfer {
 
     /// Tell an error from before the last byte from one after it.
     pub(super) fn explained(&self, error: anyhow::Error) -> anyhow::Error {
-        let is_rejected = error.downcast_ref::<Rejected>().is_some();
+        let is_told = error.is::<Rejected>() || error.is::<Unanswered>();
 
-        if self.is_sent.load(Ordering::Acquire) && !is_rejected {
-            Unanswered(error).into()
+        if self.is_sent.load(Ordering::Acquire) && !is_told {
+            Unanswered::NoLink(error).into()
         } else {
             error
         }

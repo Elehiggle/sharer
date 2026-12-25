@@ -1,9 +1,6 @@
 //! Paginated history: loading, searching, and row actions with stable identities.
 
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use cap_std::{ambient_authority, fs::Dir};
@@ -17,6 +14,7 @@ use sharer::{
 use super::{
     desktop::Desktop,
     launch::Opening,
+    picture_file::Stamp,
     state::{
         Confirmation, ConfirmedAction, HistoryLoad, HistorySelection, NoticeArea, Page, UNNAMED,
         WindowPresence, link_has_ended,
@@ -52,6 +50,8 @@ pub(crate) struct HistoryRow {
     pub token: RowToken,
     pub created_at: i64,
     pub filename: SharedString,
+    /// The size of the file as it is now. Only without a file it is that of the record.
+    pub size_bytes: u64,
     pub size: SharedString,
     pub expires: SharedString,
     /// Unix seconds, if the host has promised an end.
@@ -479,12 +479,13 @@ impl Desktop {
     /// Otherwise it would offer for a moment what has just been done.
     pub(super) fn renew_row(&mut self, entry: &HistoryEntry) {
         let history = &mut self.state.history;
+        let stamp = history.stamps.get(&entry.id);
 
         for row in history.rows.iter_mut().chain(&mut history.recent) {
             if row.token.entry_id == entry.id {
                 *row = HistoryRow {
                     file: row.file,
-                    ..row_from_entry(entry, row.token.generation)
+                    ..row_from_entry(entry, stamp, row.token.generation)
                 };
             }
         }
@@ -686,14 +687,15 @@ impl Desktop {
         let generation = self.history.generation;
         let history = &mut self.state.history;
 
-        history.rows = rows_from_entries(&page.entries, &page.files, generation);
-        history.recent = rows_from_entries(&page.recent, &page.files, generation);
+        history.rows = rows_from_entries(&page.entries, &page, generation);
+        history.recent = rows_from_entries(&page.recent, &page, generation);
         history.page = page.page;
         history.total = page.total;
         history.counts = page.counts;
         history.load = HistoryLoad::Loaded;
         // The shape of a picture is part of the page, so nothing has to move later.
         history.heads = page.heads;
+        history.stamps = page.stamps;
         self.history.requested_page = page.page;
         self.follow_thumbnails();
         self.check_latest_file();
@@ -811,19 +813,24 @@ pub(crate) fn page_count(total: u64) -> usize {
 
 fn rows_from_entries(
     entries: &[HistoryEntry],
-    files: &BTreeMap<i64, LocalFile>,
+    page: &HistoryPage,
     generation: u64,
 ) -> Vec<HistoryRow> {
     entries
         .iter()
         .map(|entry| HistoryRow {
-            file: files.get(&entry.id).copied().unwrap_or_default(),
-            ..row_from_entry(entry, generation)
+            file: page.files.get(&entry.id).copied().unwrap_or_default(),
+            ..row_from_entry(entry, page.stamps.get(&entry.id), generation)
         })
         .collect()
 }
 
-fn row_from_entry(entry: &HistoryEntry, generation: u64) -> HistoryRow {
+/// `stamp` tells what its file is like. Another program can have changed it since it was recorded.
+fn row_from_entry(entry: &HistoryEntry, stamp: Option<&Stamp>, generation: u64) -> HistoryRow {
+    let size_bytes = stamp
+        .and_then(|stamp| stamp.file_bytes)
+        .unwrap_or(entry.size_bytes);
+
     HistoryRow {
         token: RowToken {
             generation,
@@ -831,7 +838,8 @@ fn row_from_entry(entry: &HistoryEntry, generation: u64) -> HistoryRow {
         },
         created_at: entry.created_at,
         filename: display_name(&entry.filename),
-        size: format_size(entry.size_bytes).into(),
+        size_bytes,
+        size: format_size(size_bytes).into(),
         expires: if entry.expires_at.is_empty() {
             if entry.link.is_empty() {
                 "—".into()

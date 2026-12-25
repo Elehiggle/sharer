@@ -154,7 +154,8 @@ ignore = []
 [rules.rust_concrete_io_param]
 enabled = true
 # The guard owns a File lock, and the timeouts of a socket belong to its own type.
-ignore = ["src/single_instance.rs", "src/single_instance/unix.rs"]
+# FFmpeg gets the file of a recording itself, as its output.
+ignore = ["src/recording/mp4.rs", "src/single_instance.rs", "src/single_instance/unix.rs"]
 types = [
     "File",
     "Stdin",

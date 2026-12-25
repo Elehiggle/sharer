@@ -581,12 +581,8 @@ mod tests {
 
     #[test]
     fn only_the_print_screen_key_on_its_own_can_belong_to_windows() {
-        let who = |keys: &str, windows_keeps_it| {
-            taken(
-                parse_shortcut("region", keys).unwrap().unwrap(),
-                windows_keeps_it,
-            )
-        };
+        // A Mac has F13 in the place of this key, and nothing there belongs to Windows.
+        let who = |keys: &str, windows_keeps_it| taken(keys.parse().unwrap(), windows_keeps_it);
 
         assert_eq!(who("PrintScreen", true), DeadShortcut::TakenByWindows);
         assert_eq!(who("PrintScreen", false), DeadShortcut::Taken);

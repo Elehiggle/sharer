@@ -7,17 +7,20 @@ use sharer::{clipboard::stand_in, history::HistoryEntry, presentation::by_system
 
 use super::{
     super::harness::{TestApp, words},
-    DELETION_LINK, NOON, at, is_selected, open, saved, shared,
+    DELETION_LINK, NOON, at, is_selected, many, open, saved, shared,
 };
-use crate::app::{
-    artifact::CaptureTarget,
-    desktop::Desktop,
-    history::{FILE_GONE, FILE_NOT_FOUND, LocalFileAction, RECORD_IS_SENT, RowToken},
-    job::{FailureStage, JobSource},
-    picture_file::Picture,
-    shell::testing::finish_record,
-    state::{ConfirmedAction, Copied, Failure, Page, SettingsSection, UploadWork, Work},
-    tests::support::take_away,
+use crate::{
+    app::{
+        artifact::CaptureTarget,
+        desktop::Desktop,
+        history::{FILE_GONE, FILE_NOT_FOUND, LocalFileAction, RECORD_IS_SENT, RowToken},
+        job::{FailureStage, JobSource},
+        picture_file::Picture,
+        shell::testing::finish_record,
+        state::{ConfirmedAction, Copied, Failure, Page, SettingsSection, UploadWork, Work},
+        tests::support::take_away,
+    },
+    ui::words::on_this_computer,
 };
 
 const COPY: &str = by_system("cmd-c", "ctrl-c");
@@ -46,6 +49,101 @@ fn an_upload_goes_on_on_the_capture_page(cx: &mut TestAppContext) {
 
     app.click("cancel-upload");
     assert!(!app.offers("cancel-upload"), "once is enough");
+}
+
+#[gpui_kit::test]
+fn an_upload_that_ends_never_leaves_its_focus_to_the_next_one(cx: &mut TestAppContext) {
+    let mut app = TestApp::open(cx);
+    let records = [saved(&app, "chart.png", NOON)];
+
+    open(&mut app, &records);
+
+    // The small window has no words above the button, so the record gets the focus back.
+    for (extent, rest) in [((1000., 680.), "Not public"), ((640., 460.), "chart.png")] {
+        app.resize(extent);
+        app.click("upload-result");
+        app.change(|desktop| desktop.show_page(Page::History));
+        app.tab_to("cancel-upload");
+        app.change(|desktop| desktop.state.work = Work::Idle);
+
+        assert!(app.offers("upload-result"), "{extent:?}");
+
+        let name = app.focused_name().unwrap_or_default();
+
+        assert!(name.starts_with(rest), "{extent:?}: {name}");
+
+        while app.test.jobs.try_recv().is_ok() {}
+
+        app.press("enter");
+        assert!(app.test.jobs.try_recv().is_err(), "{extent:?}");
+        app.change(|desktop| desktop.show_page(Page::History));
+    }
+}
+
+/// Enter would publish a capture that nobody has chosen.
+#[gpui_kit::test]
+fn a_record_that_arrives_never_takes_over_the_focus_of_an_upload(cx: &mut TestAppContext) {
+    let mut app = TestApp::open(cx);
+    let records = [saved(&app, "chart.png", NOON)];
+
+    open(&mut app, &records);
+
+    for (name, minutes, extent) in [
+        ("first.png", 1, (1000., 680.)),
+        ("second.png", 2, (640., 460.)),
+    ] {
+        app.resize(extent);
+        app.tab_to("upload-result");
+
+        let newer = saved(&app, name, NOON + minutes * 60);
+        let newer = app.test.archive(&[newer])[0];
+
+        app.change(Desktop::retry_history);
+        app.answer_history();
+        rests_on(&mut app, newer);
+        app.change(|desktop| desktop.show_page(Page::History));
+    }
+}
+
+/// The neighbor takes the place of the record, but not the decision to upload it.
+#[gpui_kit::test]
+fn a_record_that_disappears_never_leaves_the_focus_of_its_upload(cx: &mut TestAppContext) {
+    let mut app = TestApp::open(cx);
+    let records = many(&app, 3);
+    let ids = open(&mut app, &records);
+
+    app.click(at("history-row", ids[1]));
+    app.tab_to("upload-result");
+    app.test.take_from_archive(ids[1]);
+    app.change(Desktop::retry_history);
+    app.answer_history();
+    rests_on(&mut app, ids[0]);
+}
+
+/// This record is selected now, and Enter does not upload it.
+fn rests_on(app: &mut TestApp<'_>, id: i64) {
+    assert!(app.offers("upload-result"));
+    assert!(is_selected(app, id));
+    assert_eq!(app.find(at("history-row", id)).focused(), Some(true));
+
+    app.press("enter");
+    assert!(app.test.jobs.try_recv().is_err());
+}
+
+/// The list goes on with the arrow keys, whatever lies under the mouse beside it.
+#[gpui_kit::test]
+fn a_press_on_a_heading_leaves_the_focus_in_the_list(cx: &mut TestAppContext) {
+    let mut app = TestApp::open(cx);
+    let records = [
+        saved(&app, "chart.png", NOON),
+        saved(&app, "map.png", NOON - 60),
+    ];
+    let ids = open(&mut app, &records);
+
+    app.click(at("history-row", ids[0]));
+    app.click("result-public");
+    app.press("down");
+    assert!(is_selected(&mut app, ids[1]));
 }
 
 #[gpui_kit::test]
@@ -330,7 +428,10 @@ fn a_file_that_vanishes_is_found_out_by_the_first_action(cx: &mut TestAppContext
     assert_eq!(notice(&mut app), Some((FILE_NOT_FOUND.to_owned(), true)));
     app.answer_history();
     assert!(!app.shows("open-file"));
-    assert!(!app.says("On this PC"), "the record no longer claims it");
+    assert!(
+        !app.says(&on_this_computer()),
+        "the record no longer claims it"
+    );
     assert!(app.says("File unavailable"));
 
     // With a link there is something to show.

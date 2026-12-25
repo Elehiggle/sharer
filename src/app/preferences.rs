@@ -138,6 +138,15 @@ impl Desktop {
     /// The native registrations change first, because only the system knows if they succeed.
     /// Every failure restores what was active before.
     pub(super) fn apply_settings(&mut self, next: AppConfig) -> Result<()> {
+        let known = self.config.clone();
+
+        self.apply_answers(next, &known)
+    }
+
+    /// The same, but whatever is different from `known` counts as an answer of the user.
+    ///
+    /// An answer is stored even if another process has stored something else meanwhile.
+    pub(super) fn apply_answers(&mut self, next: AppConfig, known: &AppConfig) -> Result<()> {
         let previous = self.config.clone();
         let startup_changed = next.behavior.start_at_login != previous.behavior.start_at_login;
         let shortcuts_changed = next.shortcuts != previous.shortcuts;
@@ -156,7 +165,7 @@ impl Desktop {
             self.register_shortcuts(&next.shortcuts);
         }
 
-        if let Err(error) = next.save_changes(&previous, &self.storage) {
+        if let Err(error) = next.save_changes(known, &self.storage) {
             let mut reason = why_not_stored(&error);
 
             if shortcuts_changed {

@@ -15,7 +15,7 @@ use sharer::{
     upload::{UploadPayload, UploaderKind},
 };
 
-use super::harness::{LINK, TestApp, recording, uploading, words};
+use super::harness::{LINK, TestApp, plain_shortcuts, recording, uploading, words};
 use crate::{
     app::{
         desktop::DesktopEvent,
@@ -166,10 +166,7 @@ fn a_file_has_its_name_and_its_actions_while_it_travels(cx: &mut TestAppContext)
 
 #[gpui_kit::test]
 fn keys_that_another_app_has_are_not_offered_as_a_way(cx: &mut TestAppContext) {
-    let mut app = TestApp::open_with(cx, |config| {
-        config.shortcuts.region = "PrintScreen".to_owned();
-        config.shortcuts.screen = "control+PrintScreen".to_owned();
-    });
+    let mut app = TestApp::open_with(cx, plain_shortcuts);
     let label = |app: &mut TestApp<'_>, key: &'static str| {
         app.find(key).label().map(ToOwned::to_owned).unwrap()
     };
@@ -184,12 +181,15 @@ fn keys_that_another_app_has_are_not_offered_as_a_way(cx: &mut TestAppContext) {
     });
     assert_eq!(
         label(&mut app, "capture-region"),
-        "Capture region, PrtSc is taken"
+        "Capture region, Ctrl+Shift+F8 is taken"
     );
-    assert_eq!(label(&mut app, "capture-screen"), "Full screen, Ctrl+PrtSc");
+    assert_eq!(
+        label(&mut app, "capture-screen"),
+        "Full screen, Ctrl+Shift+F10"
+    );
     assert_eq!(
         label(&mut app, "dead-shortcut"),
-        "PrtSc is used by another app. Capture region needs other keys."
+        "Ctrl+Shift+F8 is used by another app. Capture region needs other keys."
     );
 
     app.click("change-shortcut");
@@ -199,12 +199,22 @@ fn keys_that_another_app_has_are_not_offered_as_a_way(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_desktop_that_keeps_its_keys_is_not_promised_any(cx: &mut TestAppContext) {
-    let mut app = TestApp::open(cx);
+    let mut app = TestApp::open_with(cx, plain_shortcuts);
+    let promised = |app: &mut TestApp<'_>| {
+        let names = app.with(|window, _| words(window));
+        let painted = app.painted();
 
+        ["Ctrl+Shift+F8", "Ctrl+Shift+F9", "Ctrl+Shift+F10"].map(|keys| {
+            names.iter().any(|name| name.contains(keys))
+                || painted.iter().any(|text| text.contains(keys))
+        })
+    };
+
+    assert_eq!(promised(&mut app), [true; 3]);
     app.change(|desktop| desktop.state.abilities.hears_shortcuts = false);
     assert_eq!(app.find("capture-region").label(), Some("Capture region"));
     assert_eq!(app.find("record-region").label(), Some("Record region"));
-    assert!(!app.says("PrtSc") && !app.says("Ctrl"));
+    assert_eq!(promised(&mut app), [false; 3]);
     assert!(app.offers("record-region"));
 
     app.change(|desktop| desktop.state.abilities.records = false);
@@ -320,6 +330,14 @@ fn the_focus_stays_where_the_upload_was_started(cx: &mut TestAppContext) {
     app.press("enter");
     assert!(!app.offers("cancel-upload"), "it was canceled already");
     app.change(finish_canceled_upload);
+    // An impatient second press of the same key must not begin the upload once more.
+    assert!(app.is_focused("result-public"));
+
+    while app.test.jobs.try_recv().is_ok() {}
+
+    app.press("enter");
+    assert!(app.test.jobs.try_recv().is_err());
+    app.press("tab");
     assert!(app.is_focused("upload-result"));
 
     // The file of this upload is not on the bench before it has arrived.
@@ -582,6 +600,19 @@ fn a_capture_says_that_it_is_hdr_and_what_a_copy_loses(cx: &mut TestAppContext) 
         app.find("copy-image").description(),
         Some("Copies the standard version. Copy file keeps HDR.")
     );
+}
+
+/// Another program can have made it smaller since it was captured.
+#[gpui_kit::test]
+fn the_size_beside_a_capture_is_that_of_its_file(cx: &mut TestAppContext) {
+    let mut app = TestApp::open(cx);
+
+    app.show_saved_capture();
+    app.change(|desktop| desktop.state.latest.receipt.size_bytes = 900);
+    assert!(app.tells_screen_reader("PNG, 640 \u{d7} 400, 900 B"));
+
+    app.change(|desktop| desktop.state.latest.file_bytes = Some(13));
+    assert!(app.tells_screen_reader("PNG, 640 \u{d7} 400, 13 B"));
 }
 
 #[gpui_kit::test]
@@ -1052,7 +1083,7 @@ fn a_menu_tells_the_keys(cx: &mut TestAppContext) {
 }
 
 /// No folder takes a new capture.
-fn refuse_capture(app: &mut TestApp) {
+pub(super) fn refuse_capture(app: &mut TestApp) {
     app.change(|desktop| {
         desktop.handle(
             DesktopEvent::Job(JobResult::Error {

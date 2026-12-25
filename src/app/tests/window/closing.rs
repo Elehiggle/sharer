@@ -228,6 +228,22 @@ fn quitting_during_a_recording_asks_and_then_keeps_the_recording() {
     assert!(matches!(perform(&mut fixture).as_slice(), [Effect::Quit]));
 }
 
+/// Only a new failure would keep it open.
+#[test]
+fn quitting_a_recording_without_a_frame_waits_for_nothing() {
+    let mut fixture = opened(|config| config.behavior.minimize_to_tray = false);
+
+    save_region(&mut fixture);
+    handle(&mut fixture, failed(FailureStage::Save, "The disk is full"));
+    record_region(&mut fixture);
+    fixture.desktop.window_closed();
+    fixture.desktop.quit_requested();
+    fixture.effects();
+    fixture.desktop.answer_confirmation(true);
+    handle(&mut fixture, failed(FailureStage::CaptureCanceled, ""));
+    assert!(matches!(fixture.effects().as_slice(), [Effect::Quit]));
+}
+
 #[test]
 fn quitting_during_an_upload_offers_to_wait_for_the_link() {
     let start = || {

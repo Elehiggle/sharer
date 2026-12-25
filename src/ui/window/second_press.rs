@@ -13,9 +13,9 @@ use gpui_kit::{App, DispatchPhase, Entity, Global, MouseDownEvent, Window};
 use crate::{
     app::{
         desktop::Desktop,
-        state::{Page, SettingsSection, Work},
+        state::{ConfirmedAction, Page, SettingsSection, Work},
     },
-    ui::widgets::popup,
+    ui::{lifetime::LinkState, widgets::popup},
 };
 
 /// Whoever still presses after this time means what lies there now, such as "Cancel".
@@ -30,9 +30,11 @@ struct Scene {
     section: SettingsSection,
     work: Discriminant<Work>,
     shown: i64,
-    has_link: bool,
-    /// Which of the question, the encoder and the setup cover the page.
-    covers: [bool; 3],
+    is_public: bool,
+    /// One question can lead to the next one.
+    question: Option<Discriminant<ConfirmedAction>>,
+    /// Which of the encoder and the setup cover the page.
+    covers: [bool; 2],
     commands: usize,
 }
 
@@ -80,12 +82,12 @@ fn scene(desktop: &Entity<Desktop>, cx: &App) -> Scene {
         section: state.settings.section,
         work: mem::discriminant(&state.work),
         shown: receipt.entry_id,
-        has_link: !receipt.link.is_empty(),
-        covers: [
-            state.confirmation.is_some(),
-            state.encoder.is_some(),
-            state.wizard.visible,
-        ],
+        is_public: LinkState::of_receipt(receipt).works(),
+        question: state
+            .confirmation
+            .as_ref()
+            .map(|question| mem::discriminant(&question.action)),
+        covers: [state.encoder.is_some(), state.wizard.visible],
         commands: popup::commands(cx),
     }
 }

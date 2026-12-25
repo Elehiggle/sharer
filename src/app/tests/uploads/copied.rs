@@ -45,7 +45,10 @@ fn a_copied_text_is_shown_before_it_is_sent_and_stays_with_its_link() {
     let desktop = &mut fixture.desktop;
     let question = desktop.state.confirmation.as_ref().unwrap();
 
-    assert!(matches!(question.action, ConfirmedAction::UploadText(_)));
+    assert!(matches!(
+        question.action,
+        ConfirmedAction::UploadText { .. }
+    ));
     assert!(!desktop.state.work.is_busy());
     assert!(fixture.jobs.try_recv().is_err());
 
@@ -65,6 +68,39 @@ fn a_copied_text_is_shown_before_it_is_sent_and_stays_with_its_link() {
 
     assert_eq!(latest.receipt.link, "https://public.example/text");
     assert_eq!(latest.excerpt.as_ref().unwrap().text(), TEXT);
+}
+
+/// Settings that waited for a slow drive can be saved while the question is on screen.
+#[test]
+fn a_yes_is_only_about_the_upload_that_was_shown() {
+    let changes: [fn(&mut AppConfig); 3] = [
+        // The question names the host, and that is still the same.
+        |config| config.uploader_url = "https://files.example/public".to_owned(),
+        |config| config.lifetime_seconds = 0,
+        |config| config.privacy.require_tor = true,
+    ];
+
+    for change in changes {
+        let mut fixture = copied_text("https://files.example/private".to_owned());
+        let desktop = &mut fixture.desktop;
+
+        desktop.edit_settings(change);
+        desktop.save_settings();
+
+        while desktop.is_asking_a_drive() {
+            desktop.hear_drives();
+            std::thread::yield_now();
+        }
+
+        assert!(!desktop.state.settings.dirty);
+        desktop.answer_confirmation(true);
+        assert!(fixture.jobs.try_recv().is_err());
+        assert!(!desktop.state.work.is_busy());
+        assert_eq!(
+            desktop.state.notice.as_ref().unwrap().text,
+            "The upload settings have changed. Start the upload again."
+        );
+    }
 }
 
 #[test]

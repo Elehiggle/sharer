@@ -174,43 +174,49 @@ pub(crate) fn is_hdr(filename: &str) -> bool {
 ///
 /// Everybody with the link can read it, and titles hold addresses, subjects, and names.
 pub(super) fn name_for_host(filename: &str, config: &CaptureNamingConfig) -> String {
-    if config.send_window_title || is_no_title(filename, config) {
+    if config.send_window_title {
         filename.to_owned()
     } else {
-        neutral_name(filename)
+        given_name(filename, config).unwrap_or_else(|| neutral_name(filename))
     }
 }
 
-/// Whether a capture surely has no window title for a name.
+/// The name of a capture that surely has no window title for one.
 ///
 /// Nothing keeps where the name of an older one is from, and the settings may have been others.
 /// So only a name counts that the present settings could have given.
-fn is_no_title(filename: &str, config: &CaptureNamingConfig) -> bool {
+/// A second file with it has a number, which stays here: a title can end in one as well.
+fn given_name(filename: &str, config: &CaptureNamingConfig) -> Option<String> {
     let is_given = |name: &str| match config.mode {
         CaptureNameMode::ActiveWindow => false,
         CaptureNameMode::Random => is_random(name),
         CaptureNameMode::Friendly => is_friendly(name),
         CaptureNameMode::Custom => name == sanitize_stem(&config.custom_name),
     };
-    let mut name = Path::new(filename)
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or_default();
+    let (stem, extension) = filename.rsplit_once('.')?;
+    let kind = match extension {
+        "jpg" => Some(HDR),
+        "webp" | "mp4" => Some(RECORDING),
+        _ => None,
+    };
+    let stem = [Some(stem), without_number(stem)]
+        .into_iter()
+        .flatten()
+        .find(|stem| {
+            is_given(stem)
+                || stem
+                    .rsplit_once('-')
+                    .is_some_and(|(name, end)| Some(end) == kind && is_given(name))
+        })?;
 
-    // A second file with this name has a number, and the kind of a capture can come before it.
-    while !is_given(name) {
-        let Some((start, end)) = name.rsplit_once('-') else {
-            return false;
-        };
+    Some(format!("{stem}.{extension}"))
+}
 
-        if ![RECORDING, HDR].contains(&end) && !is_number(end) {
-            return false;
-        }
+/// A name without the number that a second file with it gets.
+fn without_number(stem: &str) -> Option<&str> {
+    let (name, number) = stem.rsplit_once('-')?;
 
-        name = start;
-    }
-
-    true
+    (is_number(number) && number.len() <= 4 && !number.starts_with('0')).then_some(name)
 }
 
 /// Whether [`random_stem`] could have made it.
@@ -338,13 +344,19 @@ mod tests {
         ] {
             let config = config(mode);
 
-            for name in [
-                format!("{given}.png"),
-                format!("{given}-12.png"),
-                format!("{given}-hdr.jpg"),
-                format!("{given}-recording-1.mp4"),
+            for (name, told) in [
+                (".png", ".png"),
+                ("-1.png", ".png"),
+                ("-9999.png", ".png"),
+                ("-hdr.jpg", "-hdr.jpg"),
+                ("-hdr-2.jpg", "-hdr.jpg"),
+                ("-recording.webp", "-recording.webp"),
+                ("-recording-1.mp4", "-recording.mp4"),
             ] {
-                assert_eq!(name_for_host(&name, &config), name);
+                assert_eq!(
+                    name_for_host(&format!("{given}{name}"), &config),
+                    format!("{given}{told}")
+                );
             }
 
             // Titles of windows, or names that nobody gives any more.
@@ -355,6 +367,13 @@ mod tests {
                 "wild-cat-videos.png",
                 &format!("{given}-Mail.png"),
                 &format!("Mail-{given}.png"),
+                // Nobody gives such a number, and none to a number.
+                &format!("{given}-10000.png"),
+                &format!("{given}-012.png"),
+                &format!("{given}-2026-12.png"),
+                &format!("{given}-2026-987654321.png"),
+                &format!("{given}-hdr.png"),
+                &format!("{given}-1-recording.png"),
             ] {
                 assert_eq!(name_for_host(name, &config), "screenshot.png", "{name}");
             }

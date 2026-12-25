@@ -6,17 +6,48 @@
 use std::ops::Range;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime};
 use reqwest::Url;
 use serde_json::Value;
 
 use super::UploadTarget;
 
 /// Stands for what was taken out.
-const HIDDEN: &str = "(hidden)";
-/// Shorter parts of an address are no secrets, but words that occur everywhere.
-const SHORTEST_PARAMETER: usize = 6;
+pub(super) const HIDDEN: &str = "(hidden)";
+/// Shorter parts of an address or an answer are only words that occur everywhere.
+const SHORTEST_PART: usize = 6;
+/// A sentence can tell a key that is as short as a PIN. Shorter numbers are days and limits.
+const SHORTEST_KEY: usize = 4;
 /// An answer can have been written into another one, like JSON into JSON.
 const ENCODINGS: usize = 2;
+/// Each one is looked for in the whole answer, and thousands would take seconds.
+const MOST_DELETIONS: usize = 64;
+/// What can stand behind a link in a text without being a part of it.
+const AFTER_LINK: [char; 11] = ['.', ',', ';', ':', '!', '?', ')', ']', '}', '/', '`'];
+/// The same in front of a word.
+const BEFORE_WORD: [char; 4] = ['(', '[', '{', '`'];
+/// Words that are no key where a field speaks of deletion.
+///
+/// Hosts tell there how it went, or what is wrong with a setting.
+/// Every other word can be a key, because some hosts make keys that sound like a word.
+/// A word that is missing here only leaves a gap in what a host explains.
+const PLAIN_WORDS: &str = "\
+    a accepted access account after all allowed already an and anonymous any are at \
+    automatic automatically available be because been before between by can canceled \
+    cancelled cannot code completed contact could date day days delete deleted deletes \
+    deletion denied did disabled do does doesn enabled equal error exist exists expiration \
+    expired expires failed failure false field file files following for forbidden format \
+    found from greater guest guests has hash have header host hour hours id if ignored image \
+    images in incorrect integer invalid is it its keep key larger later least less lifetime \
+    limit link long longer manual manually maximum may minimum minutes missing month months \
+    more most must negative never no non none not now null number numeric of on one only \
+    open opened optional or owner parameter password pending permanent permanently \
+    permission please positive provided rejected removal remove removed request required s \
+    scheduled seconds selected server set setting short should smaller string success \
+    successful successfully support supported t take than that the them then there they this \
+    time to today token too true try unauthorized unavailable unknown unless unsupported \
+    until upload uploaded uploads url use user valid value was week weeks were when which \
+    will with within without wrong year years you your";
 /// The letters that a web page writes with a name.
 const ENTITIES: [(&str, char); 5] = [
     ("amp", '&'),
@@ -29,35 +60,20 @@ const ENTITIES: [(&str, char); 5] = [
 impl UploadTarget {
     /// Take out of a text what only the user may know.
     pub(super) fn without_secrets(&self, text: &str) -> String {
-        without(text, [deletion_links(text), self.keys_in(text)].concat())
+        let Some(deletions) = deletions_in(text) else {
+            return HIDDEN.to_owned();
+        };
+        let secrets = [self.secrets(), deletions].concat();
+
+        without(
+            text,
+            [deletion_links(text), places_of(&secrets, text)].concat(),
+        )
     }
 
-    /// Take only the keys out of an answer that went through [`hide_deletions`].
-    pub(super) fn without_keys(&self, text: &str) -> String {
-        without(text, self.keys_in(text))
-    }
-
-    /// The places of everything that identifies the user.
-    fn keys_in(&self, text: &str) -> Vec<Range<usize>> {
-        let mut secrets = self
-            .secrets()
-            .iter()
-            .map(|secret| Reading::of(secret))
-            .collect::<Vec<_>>();
-        let mut reading = Reading::of(text);
-        let mut places = Vec::new();
-
-        for encoding in 0..=ENCODINGS {
-            if encoding > 0 {
-                reading = reading.decoded();
-                // A part of the secret itself can look like an escape.
-                secrets.extend(secrets.iter().map(Reading::decoded).collect::<Vec<_>>());
-            }
-
-            places.extend(secrets.iter().flat_map(|secret| reading.places_of(secret)));
-        }
-
-        places
+    /// Take out of an answer only the keys, and the `deletions` that [`hide_deletions`] has found.
+    pub(super) fn without_keys(&self, text: &str, deletions: &[String]) -> String {
+        without_all(text, &[self.secrets().as_slice(), deletions].concat())
     }
 
     /// Everything that identifies the user, in every form in which it is sent.
@@ -80,7 +96,7 @@ impl UploadTarget {
                     .as_ref()
                     .map(|address| address.username().to_owned()),
             )
-            .filter(|value| value.len() >= SHORTEST_PARAMETER);
+            .filter(|value| value.len() >= SHORTEST_PART);
 
         headers
             .chain([self.credential.as_str(), self.header_value.as_str()])
@@ -122,10 +138,13 @@ pub fn address_without_secrets(address: &str) -> String {
     address.into()
 }
 
-/// Hide everything in an answer that deletes something.
+/// Hide everything in an answer that deletes something, and tell what that was.
 ///
 /// The name of a field tells it, or the words around a link.
-pub(super) fn hide_deletions(answer: &mut Value) {
+/// The host can repeat the same in any other place, where nothing tells it.
+/// Returns nothing if that is too much to look for. Nobody may read such an answer.
+pub(super) fn hide_deletions(answer: &mut Value) -> Option<Vec<String>> {
+    let mut found = Vec::new();
     let mut unread = vec![(answer, false)];
 
     while let Some((value, deletes)) = unread.pop() {
@@ -142,14 +161,169 @@ pub(super) fn hide_deletions(answer: &mut Value) {
                 );
             }
 
-            Value::String(_) | Value::Number(_) if deletes => *value = HIDDEN.into(),
+            Value::String(text) if deletes => {
+                add(&mut found, keys_in(text))?;
+                *value = HIDDEN.into();
+            }
+
+            Value::Number(number) if deletes => {
+                add(&mut found, repeated(&number.to_string()))?;
+                *value = HIDDEN.into();
+            }
 
             // It can be another answer, or a sentence.
-            Value::String(text) => *text = without(text, deletion_links(text)),
+            Value::String(text) => {
+                add(&mut found, deletions_in(text)?)?;
+                *text = without(text, deletion_links(text));
+            }
 
             _ => {}
         }
     }
+
+    Some(found)
+}
+
+/// Everything in an answer that deletes something.
+///
+/// Returns nothing if that is too much, like [`hide_deletions`].
+pub(super) fn deletions_in(answer: &str) -> Option<Vec<String>> {
+    if let Ok(mut answer) = serde_json::from_str(answer) {
+        return hide_deletions(&mut answer);
+    }
+
+    let mut found = Vec::new();
+    let mut rest = answer;
+
+    for link in deletion_links(answer) {
+        add(&mut found, repeated(&answer[link]))?;
+    }
+
+    // A server can write a warning before its answer.
+    while let Some(start) = rest.find('{') {
+        let mut values = serde_json::Deserializer::from_str(&rest[start..]).into_iter();
+        let length = if let Some(Ok(mut value)) = values.next() {
+            add(&mut found, hide_deletions(&mut value)?)?;
+            values.byte_offset()
+        } else {
+            1
+        };
+
+        rest = &rest[start + length..];
+    }
+
+    Some(found)
+}
+
+/// Add what is not there yet. Returns nothing if that makes too many.
+fn add(found: &mut Vec<String>, deletions: Vec<String>) -> Option<()> {
+    for deletion in deletions {
+        if !found.contains(&deletion) {
+            found.push(deletion);
+        }
+
+        if found.len() > MOST_DELETIONS {
+            return None;
+        }
+    }
+
+    Some(())
+}
+
+/// What to look for if a host repeats something that deletes.
+pub(super) fn repeated(deletion: &str) -> Vec<String> {
+    forms_of(deletion)
+        .filter(|form| form.len() >= SHORTEST_PART)
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+/// The ways to write something that deletes.
+///
+/// The host can write the first part of a link in another way, or leave it out.
+fn forms_of(deletion: &str) -> impl Iterator<Item = &str> {
+    let whole = deletion.trim().trim_end_matches(AFTER_LINK);
+    let path = whole
+        .split_once("://")
+        .and_then(|(_, link)| Some(&link[link.find('/')?..]));
+
+    [Some(whole), path].into_iter().flatten()
+}
+
+/// What to look for if a host repeats a field that speaks of deletion.
+///
+/// Such a field can also have a date or a message.
+/// Nobody could read an explanation without the words of these.
+/// So dates and [`PLAIN_WORDS`] are not looked for, and everything else is.
+/// How a word looks does not matter, because a key can look like any other word.
+/// What a sentence calls it does not matter either: that can be in any language.
+fn keys_in(value: &str) -> Vec<String> {
+    let value = value.trim();
+
+    if !value.contains(char::is_whitespace) {
+        return if is_plain(value.trim_end_matches(AFTER_LINK)) {
+            Vec::new()
+        } else {
+            repeated(value)
+        };
+    }
+
+    let lowercase = value.to_ascii_lowercase();
+    let words = words_in(value)
+        .filter_map(|place| {
+            let word = value[place.clone()].trim_start_matches(BEFORE_WORD);
+            let start = place.end - word.len();
+            let word = word.trim_end_matches(AFTER_LINK);
+
+            (!word.is_empty()).then(|| start..start + word.len())
+        })
+        .collect::<Vec<_>>();
+    let is_plain = |word: &Range<usize>| is_plain(&value[word.clone()]);
+    let plain = words.iter().filter(|word| is_plain(word)).count();
+    // A key with spaces has hardly any plain word, but half of "30 days" is one.
+    let whole = (plain * 2 < words.len()).then_some(0..value.len());
+    let parts = words.split(is_plain).flat_map(|unknown| {
+        // Such a key can also stand in a sentence, and each group of it can be too short.
+        let together = unknown
+            .first()
+            .zip(unknown.last())
+            .map(|(first, last)| first.start..last.end);
+        let links = unknown.iter().filter_map(|word| link_in(&lowercase, word));
+
+        together
+            .into_iter()
+            .chain(unknown.iter().cloned())
+            .chain(links)
+    });
+
+    whole
+        .into_iter()
+        .chain(parts)
+        .flat_map(|place| forms_of(&value[place]))
+        .filter(|key| key.len() >= SHORTEST_KEY)
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+/// Whether whoever opens the public link opens the deletion link, however a host writes them.
+pub(super) fn is_same_link(public: &str, deletion: &str) -> bool {
+    let (Ok(public), Ok(deletion)) = (Url::parse(public), Url::parse(deletion)) else {
+        return false;
+    };
+    let place = |link: &Url| {
+        let path = link.path().trim_end_matches('/');
+        let request = format!("{path}?{}", link.query().unwrap_or_default());
+
+        (
+            link.host_str().map(ToOwned::to_owned),
+            link.port(),
+            Reading::of(&request).decoded().bytes,
+        )
+    };
+    // It never leaves the browser, so it can be all that a page needs to delete the file.
+    let secret = deletion.fragment().filter(|secret| !secret.is_empty());
+
+    place(&public) == place(&deletion) && (secret.is_none() || secret == public.fragment())
 }
 
 /// What the client makes of the name and the password in front of the host.
@@ -177,9 +351,7 @@ fn speaks_of_deletion(name: &str) -> bool {
 ///
 /// The words can stand beside the link or in it, and nobody can tell which one is meant.
 fn deletion_links(text: &str) -> Vec<Range<usize>> {
-    let ends_link = |letter: char| letter.is_whitespace() || "\"'<>".contains(letter);
     let lowercase = text.to_ascii_lowercase();
-    let mut end = 0;
 
     if !lowercase
         .split(|letter: char| !letter.is_alphanumeric() && letter != '_')
@@ -188,17 +360,78 @@ fn deletion_links(text: &str) -> Vec<Range<usize>> {
         return Vec::new();
     }
 
-    lowercase
-        .split_inclusive(ends_link)
-        .filter_map(|word| {
-            let start = end;
-
-            end += word.len();
-            let word = word.trim_end_matches(ends_link);
-
-            Some(start + word.find("http")?..start + word.len())
-        })
+    words_in(text)
+        .filter_map(|word| link_in(&lowercase, &word))
         .collect()
+}
+
+/// The place of the link in a word. Something else can stand in front of it.
+fn link_in(lowercase: &str, word: &Range<usize>) -> Option<Range<usize>> {
+    let start = lowercase[word.clone()].find("http")?;
+
+    Some(word.start + start..word.end)
+}
+
+/// The places of the words in a text.
+fn words_in(text: &str) -> impl Iterator<Item = Range<usize>> {
+    let mut end = 0;
+
+    text.split_inclusive(ends_link).map(move |word| {
+        let start = end;
+
+        end += word.len();
+        start..start + word.trim_end_matches(ends_link).len()
+    })
+}
+
+fn ends_link(letter: char) -> bool {
+    letter.is_whitespace() || "\"'<>".contains(letter)
+}
+
+/// Whether a word is known to be neither a link nor a key.
+fn is_plain(word: &str) -> bool {
+    let is_moment = NaiveDate::parse_from_str(word, "%Y-%m-%d").is_ok()
+        || NaiveTime::parse_from_str(word, "%H:%M:%S").is_ok()
+        || NaiveDateTime::parse_from_str(word, "%Y-%m-%dT%H:%M:%S%.f").is_ok()
+        || DateTime::parse_from_rfc3339(word).is_ok();
+
+    // A setting can have a name like "delete_after", and a word an apostrophe.
+    is_moment
+        || word.split(['_', '-', '\u{2019}']).all(|part| {
+            PLAIN_WORDS
+                .split(' ')
+                .any(|known| known.eq_ignore_ascii_case(part))
+        })
+}
+
+/// The places of all these secrets in a text, however they are written there.
+fn places_of(secrets: &[String], text: &str) -> Vec<Range<usize>> {
+    let mut secrets = secrets
+        .iter()
+        .map(|secret| Reading::of(secret))
+        .collect::<Vec<_>>();
+    let mut reading = Reading::of(text);
+    let mut places = Vec::new();
+
+    for encoding in 0..=ENCODINGS {
+        if encoding > 0 {
+            reading = reading.decoded();
+            // A part of the secret itself can look like an escape.
+            secrets.extend(secrets.iter().map(Reading::decoded).collect::<Vec<_>>());
+            // Most have no escape at all.
+            secrets.sort_by(|one, other| one.bytes.cmp(&other.bytes));
+            secrets.dedup_by(|one, other| one.bytes == other.bytes);
+        }
+
+        places.extend(secrets.iter().flat_map(|secret| reading.places_of(secret)));
+    }
+
+    places
+}
+
+/// The text without any of these secrets.
+pub(super) fn without_all(text: &str, secrets: &[String]) -> String {
+    without(text, places_of(secrets, text))
 }
 
 /// The text with a few words in every place that is hidden.
@@ -310,149 +543,5 @@ fn entity(text: &[u8]) -> Option<(char, usize)> {
 }
 
 #[cfg(test)]
-mod tests {
-    use reqwest::StatusCode;
-
-    use super::*;
-
-    fn told(target: &UploadTarget, answer: &str) -> String {
-        let error = target.refused(StatusCode::CONFLICT, answer.as_bytes());
-
-        format!("{error:#}")
-    }
-
-    #[test]
-    fn a_secret_is_hidden_however_the_host_writes_it() {
-        let mut target = UploadTarget {
-            custom_url: "https://files.example/up".to_owned(),
-            ..UploadTarget::default()
-        };
-
-        target
-            .authorize_custom_header("Authorization", "Bearer fake/tok+en&7")
-            .unwrap();
-
-        for written in [
-            "fake/tok+en&7",
-            // JSON, also within a text that is JSON itself.
-            r"fake\/tok+en&7",
-            r"fake\u002Ftok\u002ben\u00267",
-            r"fake\\\/tok+en&7",
-            // An address.
-            "fake%2Ftok%2Ben%267",
-            "fake%2ftok%2ben%267",
-            "fake%252Ftok%252Ben%25267",
-            // A web page.
-            "fake&#x2F;tok&#43;en&amp;7",
-        ] {
-            for answer in [
-                format!(r#"{{"message":"No such key: {written}."}}"#),
-                format!("No such key: {written}."),
-            ] {
-                assert_eq!(
-                    told(&target, &answer),
-                    "the host refused the upload: No such key: (hidden).: \
-                     HTTP 409: No such key: (hidden).",
-                    "{answer}"
-                );
-            }
-        }
-
-        assert_eq!(
-            told(&target, r#"{"code":17,"sent":["Bearer fake\/tok+en&7"]}"#),
-            r#"the host refused the upload: HTTP 409: {"code":17,"sent":["(hidden)"]}"#
-        );
-    }
-
-    #[test]
-    fn every_part_of_an_address_that_can_be_a_key_is_hidden() {
-        let target = UploadTarget {
-            custom_url: "https://fake-user:p%40ss+word@files.example/up?fake-key&page=2".to_owned(),
-            ..UploadTarget::default()
-        };
-
-        assert_eq!(
-            target.without_secrets("fake-user, p@ss+word, p%40ss+word, fake-key, page 2"),
-            "(hidden), (hidden), (hidden), (hidden), page 2"
-        );
-        // This is what the client makes of the first two.
-        assert_eq!(
-            target.without_secrets("Basic ZmFrZS11c2VyOnBAc3Mrd29yZA=="),
-            "Basic (hidden)"
-        );
-    }
-
-    #[test]
-    fn an_address_is_shown_without_what_can_be_a_key() {
-        for (address, shown) in [
-            (" https://files.example ", "https://files.example"),
-            ("files.example/up", "files.example/up"),
-            (
-                "https://name:fake-password@files.example:8443/up?key=fake#part",
-                "https://files.example:8443/up",
-            ),
-            (
-                "https://fake-key@files.example/up",
-                "https://files.example/up",
-            ),
-            ("name:fake-password@files.example/up", "(hidden)"),
-            ("https://name:fake/password@files.example", "(hidden)"),
-            ("files.example/up?mail=a@files.example&key=fake", "(hidden)"),
-        ] {
-            assert_eq!(address_without_secrets(address), shown);
-        }
-    }
-
-    #[test]
-    fn a_link_that_deletes_is_left_out() {
-        let target = UploadTarget::default();
-
-        for (answer, details) in [
-            (
-                r#"{"data":{"deleteLink":"https:\/\/files.example\/d\/fake","link":"https://files.example/a"}}"#,
-                r#"{"data":{"deleteLink":"(hidden)","link":"https://files.example/a"}}"#,
-            ),
-            (
-                r#"{"deletion":{"id":17,"urls":["https://files.example/d/fake"]},"model_name":"a"}"#,
-                r#"{"deletion":{"id":"(hidden)","urls":["(hidden)"]},"model_name":"a"}"#,
-            ),
-            (
-                r#"{"message":"It exists. Delete it at https:\/\/files.example\/delete\/fake first."}"#,
-                "It exists. Delete it at (hidden) first.",
-            ),
-            (
-                r#"Warning in line 7 {"url":"https:\/\/files.example\/Remove?key=fake"}"#,
-                r#"Warning in line 7 {"url":"(hidden)"}"#,
-            ),
-            // Many of these links look like any other one.
-            (
-                r#"Warning in line 7 {"deleteLink":"https:\/\/files.example\/d\/fake"}"#,
-                r#"Warning in line 7 {"deleteLink":"(hidden)"}"#,
-            ),
-            (
-                r#"Warning in line 7 {"del_url":"https:\/\/files.example\/d\/fake"}"#,
-                r#"Warning in line 7 {"del_url":"(hidden)"}"#,
-            ),
-            (
-                r#"{"error":"{\"deleteLink\":\"https://files.example/d/fake\"}"}"#,
-                r#"{"deleteLink":"(hidden)"}"#,
-            ),
-            (
-                r#"{"message":"It exists. Delete it at https://files.example/d/fake first."}"#,
-                "It exists. Delete it at (hidden) first.",
-            ),
-            (
-                "It exists, see https://files.example/a. Remove it at https://files.example/d/fake.",
-                "It exists, see (hidden) Remove it at (hidden)",
-            ),
-        ] {
-            let told = told(&target, answer);
-
-            assert!(told.ends_with(&format!(": HTTP 409: {details}")), "{told}");
-            assert!(!told.contains("fake"), "{told}");
-        }
-
-        // Any other link can help.
-        assert!(told(&target, "Ask at https://files.example/help").contains("https://"));
-    }
-}
+#[path = "secrets_tests.rs"]
+mod tests;

@@ -24,7 +24,7 @@ use gpui_kit::{
 use super::{
     lifetime::LinkState,
     motion::{self, Beat, Pulse, Restraint},
-    places::{button_of, confirm},
+    places::{PublicFocus, button_of, confirm},
     theme::{Palette as _, layout},
     widgets::{
         answers::Answers,
@@ -56,8 +56,8 @@ pub(super) struct CapturePage {
     /// Lets the button that copied something say so.
     answers: Entity<Answers>,
     focus: FocusHandle,
-    /// Stays on the button that uploads, cancels, and then opens the link.
-    public_action: FocusHandle,
+    /// The buttons that upload the capture, cancel, and open its link.
+    public_focus: PublicFocus,
     keys: DeckKeys,
     /// What the key under the pointer would take.
     hovered: Option<Aim>,
@@ -101,7 +101,7 @@ impl CapturePage {
             bench,
             answers,
             focus: cx.focus_handle(),
-            public_action: cx.focus_handle(),
+            public_focus: PublicFocus::new(cx),
             keys: DeckKeys::new(cx),
             hovered: None,
             scroll: ScrollHandle::new(),
@@ -122,10 +122,10 @@ impl CapturePage {
         let is_sending = matches!(self.state(cx).work, Work::Uploading(_));
 
         // Whoever has started an upload finds the way out of it first.
-        if is_sending && self.focus.contains(&self.public_action, window) {
-            &self.public_action
+        if is_sending && self.focus.contains(&self.public_focus.action, window) {
+            &self.public_focus.action
         } else {
-            &self.focus
+            self.public_focus.after(window).unwrap_or(&self.focus)
         }
     }
 
@@ -210,13 +210,18 @@ impl CapturePage {
         View::of(self.state(cx)) == View::Result
     }
 
-    fn update_bench(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn update_bench(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let aim = self.hovered.or_else(|| self.keys.aim(window));
         let scene = scene::scene(self.desktop.read(cx), aim);
 
         if scene.identity != self.shown {
             self.shown = scene.identity.clone();
             self.scroll.set_offset(gpui_kit::Point::default());
+
+            // Whoever was about to upload the result before did not mean this one.
+            if self.public_focus.upload.is_focused(window) && self.shows_the_result(cx) {
+                self.public_focus.heading.focus(window, cx);
+            }
         }
 
         self.bench.update(cx, |bench, _| bench.show(scene));

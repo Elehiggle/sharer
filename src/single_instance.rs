@@ -21,7 +21,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
-use async_channel::Receiver;
+use async_channel::{Receiver, Sender};
 use sharer::storage::create_profile_directory;
 
 use self::platform::Listener;
@@ -70,6 +70,41 @@ impl Request {
             .zip(0..)
             .find(|(known, _)| *known == self)
             .map_or(u8::MAX, |(_, code)| code)
+    }
+
+    /// Whether asking twice in a row asks for the same as asking once.
+    const fn can_be_merged(self) -> bool {
+        // The second one ends the recording that the first one has started.
+        !matches!(self, Self::Start(Task::Recording))
+    }
+}
+
+/// The way from the listener to whoever carries the requests out.
+#[derive(Debug)]
+struct Requests {
+    /// Has no limit. A request must not get lost only because nobody has read the others yet.
+    queue: Sender<Request>,
+    latest: Option<Request>,
+}
+
+impl Requests {
+    const fn new(queue: Sender<Request>) -> Self {
+        Self {
+            queue,
+            latest: None,
+        }
+    }
+
+    /// Returns whether the request will be carried out.
+    fn pass_on(&mut self, request: Request) -> bool {
+        // A key can be held down while the app does not get to read anything.
+        let is_waiting = self.latest == Some(request)
+            && !self.queue.is_empty()
+            && !self.queue.is_closed()
+            && request.can_be_merged();
+
+        self.latest = Some(request);
+        is_waiting || self.queue.try_send(request).is_ok()
     }
 }
 
@@ -153,14 +188,13 @@ fn is_older_version(config_dir: &Path) -> bool {
 }
 
 fn start_primary(lock: File, config_dir: &Path) -> Acquire {
-    // Nobody reads more than a few of them at once, and a key can be held down.
-    let (sender, requests) = async_channel::bounded(Request::ALL.len());
+    let (queue, requests) = async_channel::unbounded();
     let _ = fs::remove_file(config_dir.join(OLD_ENDPOINT_FILE));
 
     Acquire::Primary {
         guard: InstanceGuard {
             // Without it a second start says that it gets no answer. This one works as ever.
-            _listener: Listener::start(config_dir, sender).ok(),
+            _listener: Listener::start(config_dir, Requests::new(queue)).ok(),
             _lock: lock,
         },
         requests,

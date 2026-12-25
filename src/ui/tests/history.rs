@@ -20,11 +20,17 @@ const DELETION_LINK: &str = "https://files.example/delete/secret";
 
 /// A capture that was only saved.
 fn saved(app: &TestApp<'_>, name: &str, created_at: i64) -> HistoryEntry {
+    const SIZE: u64 = 2048;
+
     let path = app.test.file(name);
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+
+    // The history tells how large the file itself is.
+    file.set_len(SIZE).unwrap();
 
     HistoryEntry {
         created_at,
-        ..HistoryEntry::local(name.to_owned(), 2048, &path)
+        ..HistoryEntry::local(name.to_owned(), SIZE, &path)
     }
 }
 

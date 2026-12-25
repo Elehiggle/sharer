@@ -1,14 +1,14 @@
 //! The global shortcuts: recording, refusals, conflicts, and what they cost.
 
 use gpui_kit::{TestAppContext, test::TestWindowExt as _};
-use sharer::clipboard::stand_in;
+use sharer::{clipboard::stand_in, presentation::by_system};
 
 use super::{
     A_WHILE, SAVE, bar, click, click_label, configured, draft, explanation, is_dirty, on, one,
 };
 use crate::{
     app::state::{Abilities, DeadShortcut, SettingsSection, ShortcutSlot, Status, Tone},
-    ui::tests::harness::{TestApp, words},
+    ui::tests::harness::{TestApp, plain_shortcuts, words},
 };
 
 #[gpui_kit::test]
@@ -61,11 +61,11 @@ fn keys_that_would_disturb_other_programs_are_refused_with_a_reason(cx: &mut Tes
 
     for (keys, reason) in [
         ("k", "needed for typing"),
-        ("ctrl-c", "is Copy in most apps"),
-        ("ctrl-w", "is Close in most apps"),
-        ("ctrl-t", "is New tab in most apps"),
+        (by_system("cmd-c", "ctrl-c"), "is Copy in most apps"),
+        (by_system("cmd-w", "ctrl-w"), "is Close in most apps"),
+        (by_system("cmd-t", "ctrl-t"), "is New tab in most apps"),
         ("ctrl-tab", "is Next tab in most apps"),
-        ("alt-f4", "belongs to the system"),
+        (by_system("cmd-tab", "alt-f4"), "belongs to the system"),
         // Without another key these three remove the shortcut or end the recording.
         ("shift-escape", "belongs to the system"),
         ("ctrl-backspace", "needed for deleting text"),
@@ -151,9 +151,7 @@ fn leaving_the_field_ends_a_recording(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_shortcut_that_another_app_has_is_marked_by_name(cx: &mut TestAppContext) {
-    let mut app = configured(cx, SettingsSection::General, |config| {
-        config.shortcuts.region = "PrintScreen".to_owned();
-    });
+    let mut app = configured(cx, SettingsSection::General, plain_shortcuts);
 
     app.change(|desktop| {
         desktop
@@ -164,7 +162,7 @@ fn a_shortcut_that_another_app_has_is_marked_by_name(cx: &mut TestAppContext) {
     });
     assert_eq!(
         explanation(&mut app, "Capture region"),
-        "PrtSc is used by another app"
+        "Ctrl+Shift+F8 is used by another app"
     );
 
     // Whether other keys are free is not known before they are saved.
@@ -262,7 +260,10 @@ fn a_key_that_windows_keeps_can_be_freed_there(cx: &mut TestAppContext) {
     });
     assert_eq!(
         explanation(&mut app, "Capture full screen"),
-        "PrtSc is used by Windows or another app"
+        by_system(
+            "F13 is used by Windows or another app",
+            "PrtSc is used by Windows or another app"
+        )
     );
     assert!(app.offers("open-windows-settings"));
 }

@@ -45,6 +45,11 @@ const STILL_RUNNING: &str = by_system(
     "ShareR keeps running. Use its icon in the tray to try again. If that does not help, quit \
      ShareR there and start it again.",
 );
+/// The capture would be gone with the program, so that does not end by itself.
+const HOLDS_CAPTURE: &str = "A capture is not saved yet, because no folder has taken it. ShareR keeps running until it \
+     is saved. Free up space on the drive, then open ShareR again.";
+const HOLDS_CAPTURES: &str = "Some captures are not saved yet, because no folder has taken them. ShareR keeps running \
+     until they are saved. Free up space on the drive, then open ShareR again.";
 const NO_WINDOW: &str = "The ShareR window cannot open";
 
 /// The text of a dialog of the system.
@@ -167,8 +172,8 @@ pub(super) struct Reporter {
 }
 
 impl Reporter {
-    /// Say that the window did not open this time.
-    pub(super) fn window_failed(&self, error: &anyhow::Error) {
+    /// Say that the window did not open this time, while `held` captures have no file.
+    pub(super) fn window_failed(&self, error: &anyhow::Error, held: usize) {
         let _ = crate::write_error(&mut std::io::stderr().lock(), error);
 
         if self.is_shown.swap(true, Ordering::AcqRel) {
@@ -176,11 +181,7 @@ impl Reporter {
         }
 
         let is_shown = Arc::clone(&self.is_shown);
-        let message = Message {
-            title: NO_WINDOW.to_owned(),
-            text: format!("{STILL_RUNNING}\n\n{}", sentence(error)),
-            remedy: None,
-        };
+        let message = sign_of_life(error, held);
         let spawned = std::thread::Builder::new()
             .name("sharer-message".to_owned())
             .spawn(move || {
@@ -191,6 +192,21 @@ impl Reporter {
         if spawned.is_err() {
             self.is_shown.store(false, Ordering::Release);
         }
+    }
+}
+
+/// What a program without a window says while it goes on.
+fn sign_of_life(error: &anyhow::Error, held: usize) -> Message {
+    let advice = match held {
+        0 => STILL_RUNNING,
+        1 => HOLDS_CAPTURE,
+        _ => HOLDS_CAPTURES,
+    };
+
+    Message {
+        title: NO_WINDOW.to_owned(),
+        text: format!("{advice}\n\n{}", sentence(error)),
+        remedy: None,
     }
 }
 
@@ -346,5 +362,17 @@ mod tests {
             message.text,
             format!("{NO_GRAPHICS}\n\nFailed to open the application window: no adapter.")
         );
+    }
+
+    #[test]
+    fn a_program_that_keeps_a_capture_in_memory_says_how_to_save_it() {
+        let error = anyhow::anyhow!("no adapter").context(WindowFailure);
+
+        for (held, advice) in [(0, STILL_RUNNING), (1, HOLDS_CAPTURE), (2, HOLDS_CAPTURES)] {
+            assert_eq!(
+                sign_of_life(&error, held).text,
+                format!("{advice}\n\nFailed to open the application window: no adapter.")
+            );
+        }
     }
 }

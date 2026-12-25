@@ -46,7 +46,7 @@ use self::{
 use super::{
     messages,
     motion::{self, Beat, Pulse},
-    places::{button_of, confirm},
+    places::{PublicFocus, button_of, confirm},
     theme::{Palette as _, layout},
     widgets::{
         answers::Answers, bench::Arrival, commands::Command, menu::CaptureMenu, verbs::Subject,
@@ -73,8 +73,8 @@ pub(super) struct HistoryPage {
     desktop: Entity<Desktop>,
     /// Belongs to the selected record, so that keys and menus start there.
     focus: FocusHandle,
-    /// Stays on the button that uploads the selected record, cancels, and then opens its link.
-    public_action: FocusHandle,
+    /// The buttons that upload the selected record, cancel, and open its link.
+    public_focus: PublicFocus,
     search: Entity<InputState>,
     /// Applies the typed text after a pause.
     pending: Option<Task<()>>,
@@ -199,7 +199,7 @@ impl HistoryPage {
         ];
         let mut page = Self {
             focus: cx.focus_handle().tab_stop(true),
-            public_action: cx.focus_handle(),
+            public_focus: PublicFocus::new(cx),
             search,
             pending: None,
             view: desktop.read(cx).config().history_view,
@@ -233,6 +233,11 @@ impl HistoryPage {
         page.follow(window, cx);
 
         page
+    }
+
+    /// Where the focus goes when the element that held it is gone.
+    pub(super) fn resting_focus(&self, window: &Window) -> &FocusHandle {
+        self.public_focus.after(window).unwrap_or(&self.focus)
     }
 
     /// Put the cursor into the search field. The page is already shown.
@@ -407,6 +412,7 @@ impl HistoryPage {
     fn arrive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let desktop = self.desktop.clone();
         let wanted = self.wanted.map(|wanted| wanted.entry_id);
+        let selected = self.selected;
 
         if let Some(wanted) = self.wanted {
             let rows = &self.history(cx).rows;
@@ -454,6 +460,11 @@ impl HistoryPage {
             if !self.records.are_those(&before) {
                 self.replaced(&before, position, place, cx);
             }
+        }
+
+        // Whoever was about to upload the record before did not mean this one.
+        if self.selected != selected && self.public_focus.upload.is_focused(window) {
+            self.focus.focus(window, cx);
         }
 
         self.successor = Successor::default();

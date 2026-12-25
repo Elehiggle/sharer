@@ -1196,6 +1196,123 @@ fn a_preview_beside_the_gain_map_goes_and_the_gain_map_stays() {
     );
 }
 
+/// The two images of an HDR photo that tells of its gain map only as ISO 21496-1 wants it.
+fn iso_images() -> [Vec<u8>; 2] {
+    [&[0; 4][..], &[0, 0, 0, 0, 0x40, 1, 2, 3]].map(|numbers| {
+        let mut image = small_image(image::ImageFormat::Jpeg);
+
+        image.splice(2..2, jpeg_segment(0xe2, &[ISO_GAIN_MAP, numbers].concat()));
+        image
+    })
+}
+
+/// Clean HDR photos of Google and Apple, and one after ISO 21496-1.
+fn hdr_photos() -> [Vec<u8>; 3] {
+    let [picture, gain_map] = iso_images();
+
+    [
+        google_hdr_images(&[], "").0,
+        HDR.to_vec(),
+        photo_with_mpf(&[&picture, &gain_map], 0),
+    ]
+    .map(|photo| cleaned(&photo).unwrap())
+}
+
+#[test]
+fn another_photo_goes_with_its_gain_map() {
+    let ordinary = small_image(image::ImageFormat::Jpeg);
+    let hdr = hdr_photos();
+    // A camera has a table as well, and it leads to nothing but its preview.
+    let with_preview = photo_with_mpf(&[&ordinary, SDR], 0);
+
+    for photo in &hdr {
+        assert_eq!(cleaned(photo).as_ref(), Some(photo), "both images stay");
+
+        for picture in [&ordinary, &with_preview] {
+            assert_eq!(
+                cleaned(&[&picture[..], photo].concat()).as_ref(),
+                Some(&ordinary)
+            );
+        }
+
+        for first in &hdr {
+            assert_eq!(
+                cleaned(&[&first[..], photo].concat()).as_ref(),
+                Some(first),
+                "one gain map is enough"
+            );
+        }
+
+        // Nobody can tell what has become of the gain map that the first image speaks of.
+        let mut alone = ordinary.clone();
+
+        add_jpeg_xmp(&mut alone, &google_primary_xmp(9));
+        assert_eq!(cleaned(&[&alone[..], photo].concat()), None);
+        assert_eq!(cleaned(&[&alone[..], &ordinary].concat()), None);
+    }
+}
+
+#[test]
+fn a_picture_without_its_gain_map_does_not_get_that_of_another_photo() {
+    let version = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/" hdrgm:Version="1.0"/></rdf:RDF>"#;
+    let ordinary = small_image(image::ImageFormat::Jpeg);
+    let [iso, gain_map] = iso_images();
+    let mut stale = photo_with_mpf(&[&iso, &gain_map], 0);
+
+    stale.truncate(stale.len() - gain_map.len());
+
+    let [without_length, only_version] = [&google_primary_xmp(0), version].map(|xmp| {
+        let mut picture = ordinary.clone();
+
+        add_jpeg_xmp(&mut picture, xmp);
+        cleaned(&picture).unwrap()
+    });
+
+    for photo in hdr_photos() {
+        for (picture, expected) in [
+            (&iso, &iso),
+            (&without_length, &without_length),
+            (&only_version, &only_version),
+            (&stale, &iso),
+        ] {
+            assert_eq!(
+                cleaned(&[&picture[..], &photo].concat()).as_ref(),
+                Some(expected)
+            );
+        }
+
+        // Somebody has to decide if the table of the picture leads to that gain map.
+        let length = u64::try_from(photo.len()).unwrap();
+        let end = jpeg_end(&mut Cursor::new(photo.as_slice()), length, 0).unwrap();
+        let (first, other) = photo.split_at(usize::try_from(end).unwrap());
+
+        assert_eq!(
+            cleaned(&photo_with_mpf(&[&ordinary, first, other], 0)),
+            None
+        );
+    }
+
+    // Only the first image of a photo has a table, whatever else it says.
+    let mut curved = ordinary;
+
+    curved.splice(2..2, jpeg_segment(0xea, b"AROT\0\0\0\0\0\0"));
+    let mut photo = photo_with_mpf(&[&curved, &gain_map], 0);
+
+    assert_eq!(cleaned(&[&iso[..], &photo].concat()).as_ref(), Some(&iso));
+
+    // It stays the first image if nobody can read the table, here for want of its byte order.
+    photo[2 + 4 + 4] = b'X';
+    assert_eq!(cleaned(&[&iso[..], &photo].concat()).as_ref(), Some(&iso));
+
+    // A gain map can say in one place what it is, and in another one only the version.
+    let mut both = gain_map;
+
+    add_jpeg_xmp(&mut both, version);
+    let photo = [&iso[..], &both].concat();
+
+    assert_eq!(cleaned(&photo).as_ref(), Some(&photo));
+}
+
 /// Little-endian, as phones write it: the camera was held upright, and then a location.
 const TURNED: &[u8] = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0location";
 

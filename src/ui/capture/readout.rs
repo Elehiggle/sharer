@@ -85,7 +85,7 @@ impl CapturePage {
             is_rescued: receipt.is_rescued,
             is_recorded: receipt.history_saved,
             answers: &self.answers,
-            action: &self.public_action,
+            focus: &self.public_focus,
             desktop,
         }
     }
@@ -134,7 +134,8 @@ impl CapturePage {
             .playtime
             .or_else(|| picture?.playtime)
             .map(|playtime| clock(playtime.as_secs().max(1)));
-        let size = (receipt.size_bytes > 0).then(|| format_size(receipt.size_bytes));
+        let size = latest.size_bytes();
+        let size = (size > 0).then(|| format_size(size));
         let facts = [kind, extent, playtime, size]
             .into_iter()
             .flatten()

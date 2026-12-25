@@ -30,6 +30,10 @@ impl Desktop {
         file: Box<UploadPayload>,
         capture: Option<Box<HistoryEntry>>,
     ) {
+        let Some(options) = self.current_upload_options() else {
+            return;
+        };
+
         self.ask(Confirmation {
             title: "Upload with metadata?",
             description: format!(
@@ -38,18 +42,29 @@ impl Desktop {
             .into(),
             target: file.filename.clone(),
             action_label: "Upload anyway",
-            action: ConfirmedAction::UploadAsItIs { file, capture },
+            action: ConfirmedAction::UploadAsItIs {
+                file,
+                capture,
+                options: Box::new(options),
+            },
         });
     }
 
     /// Show the copied text before anybody else can read it.
     pub(super) fn ask_about_text(&mut self, text: Box<UploadPayload>) {
+        let Some(options) = self.current_upload_options() else {
+            return;
+        };
+
         self.ask(Confirmation {
             title: "Upload this text?",
             description: "Anyone with the link can read it.".into(),
             target: text.filename.clone(),
             action_label: "Upload",
-            action: ConfirmedAction::UploadText(text),
+            action: ConfirmedAction::UploadText {
+                text,
+                options: Box::new(options),
+            },
         });
 
         // The shortcut works without a window, but the question does not.
@@ -65,7 +80,8 @@ impl Desktop {
         };
 
         if !accepted {
-            return;
+            // They have waited for the answer.
+            return self.turn_to_left_behind();
         }
 
         match confirmation.action {
@@ -77,25 +93,31 @@ impl Desktop {
 
             ConfirmedAction::DiscardCapture => self.let_go(),
 
-            ConfirmedAction::DiscardCaptureAndQuit => {
-                self.let_go();
-                self.quit_when_done();
-            }
+            ConfirmedAction::DiscardCaptureAndQuit => self.let_go_and_quit(),
 
-            ConfirmedAction::UploadAsItIs { file, capture } => {
+            ConfirmedAction::UploadAsItIs {
+                file,
+                capture,
+                options,
+            } => {
                 let is_capture = capture.is_some();
-
-                self.queue_upload(JobSource::AsItIs {
+                let source = JobSource::AsItIs {
                     payload: *file,
                     capture,
-                });
+                };
+
+                self.upload_agreed(source, &options);
                 self.state.latest.is_source = is_capture && self.state.work.is_uploading();
             }
 
-            ConfirmedAction::UploadText(text) => self.queue_upload(JobSource::AsItIs {
-                payload: *text,
-                capture: None,
-            }),
+            ConfirmedAction::UploadText { text, options } => {
+                let source = JobSource::AsItIs {
+                    payload: *text,
+                    capture: None,
+                };
+
+                self.upload_agreed(source, &options);
+            }
 
             ConfirmedAction::OpenLatestDeletionPage { name, receipt } => {
                 self.open_latest_deletion_page(&name, &receipt);

@@ -14,6 +14,8 @@ ShareR --init https://uploads.example/upload --header "Authorization: Bearer tok
 
 The header value is stored in ShareR's private per-user database. It is never written to logs.
 
+An address can hold a key as well: a name or a password in front of the host, or something behind a question mark. ShareR then hides the whole address like a password, and the eye beside it shows it.
+
 Headers are bound to the endpoint where they were configured, including its scheme, host, port, path, and query parameters. Equivalent URL spellings (such as the default HTTPS port) share the same binding; fragments are ignored. Changing the endpoint clears the old header. Re-enter the header to authorize it for the new endpoint. Existing saved headers are bound to their existing endpoint when loaded after upgrading.
 
 ## Request
@@ -42,9 +44,9 @@ A successful upload returns JSON in this shape:
 }
 ```
 
-`link` and `deleteLink` must be absolute HTTP or HTTPS URLs. `deleteLink` is a sensitive capability and should be impossible to guess. ShareR stores both links in local history.
+`link` and `deleteLink` must be absolute HTTP or HTTPS URLs. `deleteLink` can be empty. Otherwise it is a sensitive capability and should be impossible to guess. ShareR stores both links in local history. If both are the same link, ShareR copies neither and says that the only link would also delete the file. It treats such an upload as not confirmed, because the file may be public.
 
-`originalName` can be any text, and `size` any whole number of bytes. History keeps the name that the file has on your computer and the size of what was sent.
+`originalName` can be any text, and `size` any whole number of bytes. History keeps the name that the file has on your computer. It shows the size of that file, or the size of what was sent if the file is gone.
 
 `expiresAt` can be omitted or empty when the server does not report when the link expires. ShareR then shows no expiration.
 

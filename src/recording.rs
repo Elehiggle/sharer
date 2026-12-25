@@ -1,22 +1,25 @@
 //! Region recording into a temporary WebP or MP4 file.
 
 use std::{
+    env,
     fs::File,
     io::{ErrorKind, Seek as _, SeekFrom},
-    sync::mpsc::{Receiver, RecvTimeoutError},
+    path::Path,
+    sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
 use image::DynamicImage;
 use sharer::{
-    capture::{DesktopRegion, RegionCapturer, recording_frame_bytes},
+    capture::{Canceled, ChosenRegion, RegionCapturer, recording_frame_bytes},
     config::{CaptureResolution, RecordingFormat},
     upload::UploadPayload,
     validate_recording_fps,
 };
 
 pub(crate) mod cover;
+pub(crate) mod draft;
 pub(crate) mod ffmpeg;
 mod mp4;
 mod webp;
@@ -46,8 +49,11 @@ pub(super) struct RecordedCapture {
     pub(super) warning: Option<String>,
 }
 
+/// Record until the time is up, the file is full, or something arrives through `stop`.
+///
+/// Fails with [`Canceled`] if that happens before there is a single frame.
 pub(super) fn capture_region(
-    region: DesktopRegion,
+    region: &ChosenRegion,
     stop: &Receiver<()>,
     filename_stem: &str,
     settings: RecordingSettings,
@@ -68,27 +74,70 @@ pub(super) fn capture_region(
         capture: || capturer.capture_rgba(),
     };
 
-    match settings.format {
+    record_in(
+        &draft::folder()?,
+        extent,
+        stop,
+        filename_stem,
+        settings,
+        callbacks,
+    )
+}
+
+/// Record into this folder. A finished recording stays there until it is saved or discarded.
+fn record_in<N, C>(
+    folder: &Path,
+    extent: (u32, u32),
+    stop: &Receiver<()>,
+    filename_stem: &str,
+    settings: RecordingSettings,
+    callbacks: RecordingCallbacks<N, C>,
+) -> Result<RecordedCapture>
+where
+    N: FnMut() -> Instant,
+    C: FnMut() -> Result<Option<Vec<u8>>>,
+{
+    let (output, draft) = draft::create(folder)?;
+    // One without a name is where the system has its temporary files.
+    let place = draft
+        .as_deref()
+        .and_then(Path::parent)
+        .map_or_else(env::temp_dir, Path::to_owned);
+    let mut recorded = match settings.format {
         RecordingFormat::Webp => {
-            let output =
-                tempfile::tempfile().context("failed to create a temporary recording file")?;
             let writer = WebpWriter::new(output, extent, settings.max_bytes)?;
 
-            record(writer, stop, filename_stem, settings, callbacks)
+            record(writer, &place, stop, filename_stem, settings, callbacks)
         }
 
         RecordingFormat::Mp4 => {
-            let writer =
-                mp4::Mp4Writer::new(extent, settings.frames_per_second, settings.max_bytes)?;
+            let writer = mp4::Mp4Writer::new(
+                output,
+                extent,
+                settings.frames_per_second,
+                settings.max_bytes,
+            )?;
 
-            record(writer, stop, filename_stem, settings, callbacks)
+            record(writer, &place, stop, filename_stem, settings, callbacks)
         }
+    }?;
+
+    // If that fails, the open file is still as good as before.
+    if let Some(draft) = draft
+        && let Ok(payload) = draft::finish(draft, recorded.payload.filename.clone())
+    {
+        recorded.payload = payload;
     }
+
+    Ok(recorded)
 }
 
 /// Record until something ends it, and make a named file of what there is.
+///
+/// `place` is the folder that the file is in until then.
 fn record<W, N, C>(
     writer: W,
+    place: &Path,
     stop: &Receiver<()>,
     filename_stem: &str,
     settings: RecordingSettings,
@@ -130,7 +179,7 @@ where
             settings.max_bytes / (1024 * 1024 * 1024)
         )),
 
-        Ending::Failed(error) => Some(ended_early(error)),
+        Ending::Failed(error) => Some(ended_early(error, place)),
     };
 
     // A frame that did not fit on the drive may have left a part of itself at the end.
@@ -216,7 +265,9 @@ impl Pace {
 }
 
 /// What became of a recording that is shorter than it should be.
-fn ended_early(error: &anyhow::Error) -> String {
+///
+/// Its folder can be on another drive than the captures, so a full one has to be named.
+fn ended_early(error: &anyhow::Error, place: &Path) -> String {
     let is_full = error
         .chain()
         .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
@@ -230,7 +281,10 @@ fn ended_early(error: &anyhow::Error) -> String {
         || format!("{error:#}").contains("No space left on device");
 
     if is_full {
-        "The recording ended early: the drive for temporary files is full".to_owned()
+        format!(
+            "The recording ended early: no space is left on the drive with {}",
+            place.display()
+        )
     } else {
         format!("The recording ended early: {error:#}")
     }
@@ -319,7 +373,8 @@ where
     loop {
         let current_time = now();
 
-        if last_timestamp.is_some() && current_time >= deadline {
+        // Opening the screen and the encoder takes a while, and nobody waits for them to stop.
+        if is_stopped(stop) || (last_timestamp.is_some() && current_time >= deadline) {
             break;
         }
 
@@ -333,7 +388,14 @@ where
 
             None => 0,
         };
-        let image = match capture_frame(frame_bytes, &mut capture) {
+        let image = capture_frame(frame_bytes, &mut capture);
+
+        // It can show something that was hidden until the recording was stopped.
+        if is_stopped(stop) {
+            break;
+        }
+
+        let image = match image {
             Ok(image) => image,
 
             Err(error) if last_timestamp.is_none() => {
@@ -391,11 +453,12 @@ where
         }
     }
 
+    let last_timestamp = last_timestamp.ok_or_else(|| without_frames(&ending))?;
+
     pace.duration = now().min(deadline).saturating_duration_since(started);
 
     let final_timestamp = duration_timestamp(pace.duration)?.max(
         last_timestamp
-            .context("recording produced no frames")?
             .checked_add(1)
             .context("recording duration is too long")?,
     );
@@ -411,6 +474,19 @@ where
         ending,
         pace,
     })
+}
+
+/// Whether the recording was stopped. Only the first call hears of it.
+fn is_stopped(stop: &Receiver<()>) -> bool {
+    !matches!(stop.try_recv(), Err(TryRecvError::Empty))
+}
+
+/// Why there is nothing to save.
+fn without_frames(ending: &Ending) -> anyhow::Error {
+    match ending {
+        Ending::Requested => Canceled.into(),
+        _ => anyhow::anyhow!("recording produced no frames"),
+    }
 }
 
 /// Finish a recording that ended for the given reason.

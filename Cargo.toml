@@ -98,7 +98,7 @@ url = "2"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.4", features = ["fs"] }
+rustix = { version = "1.1.4", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
 reqwest = { version = "0.13.1", default-features = false, features = ["blocking", "json", "multipart", "native-tls", "socks", "stream", "system-proxy"] }
@@ -120,7 +120,6 @@ libc = { version = "0.2", optional = true }
 libloading = { version = "0.8.9", optional = true }
 reqwest = { version = "0.13.1", default-features = false, features = ["blocking", "json", "multipart", "rustls-no-provider", "socks", "stream", "system-proxy"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
-rustix = { version = "1.1.4", features = ["process"] }
 tokio = { version = "1", features = ["signal"] }
 uuid = { version = "1", features = ["v5"], optional = true }
 wayland-client = { version = "0.31.15", optional = true }

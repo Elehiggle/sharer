@@ -12,15 +12,11 @@ use std::{
 use anyhow::{Result, ensure};
 use image::{DynamicImage, ImageBuffer, Rgba, codecs::jpeg::JpegEncoder, imageops};
 use num_traits::ToPrimitive as _;
+use sharer::upload::RECORDING_COVER_ID as ID;
 
 /// Large enough for the Capture page, and small beside most recordings.
 const BOUNDS: (u32, u32) = (1600, 1000);
 const QUALITY: u8 = 82;
-
-/// Tells this box from those of other programs.
-const ID: [u8; 16] = [
-    0x6b, 0x1e, 0x0d, 0x92, 0x4f, 0x3a, 0x4c, 0x57, 0x9d, 0x28, 0xe1, 0x70, 0x5a, 0xb3, 0xc6, 0x14,
-];
 /// Length, type, and the ID.
 const HEAD: usize = 4 + 4 + ID.len();
 /// Duration, width, and height.

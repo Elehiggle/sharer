@@ -1,13 +1,16 @@
 //! What is known about the file of an upload while it travels.
 
 use super::*;
+#[cfg(unix)]
+use crate::app::tests::support::UNSAVED;
 use crate::app::{
     history::LocalFileAction,
-    state::{JobFile, Latest, Receipt},
+    state::{Failure, JobFile, Latest, Receipt},
     tests::support::{entry_count, processed},
 };
 
 const PREVIOUS_LINK: &str = "https://public.example/previous";
+const NEW_LINK: &str = r#"{"data":{"originalName":"capture.png","size":3,"link":"https://public.example/new","deleteLink":"","expiresAt":""}}"#;
 
 /// What the worker reports about a new capture before it sends it.
 fn saved_capture(fixture: &Fixture) -> JobResult {
@@ -32,11 +35,7 @@ fn work_off(fixture: &mut Fixture) {
         JobCallbacks {
             refuges: &[],
             persist_history: |entry: &mut HistoryEntry, original: Option<&HistoryEntry>| {
-                if let Some(original) = original {
-                    storage.complete_history_upload(original, entry).unwrap();
-                } else {
-                    entry.id = storage.insert_history(entry).unwrap();
-                }
+                record(&storage, entry, original).unwrap();
 
                 None
             },
@@ -50,22 +49,27 @@ fn work_off(fixture: &mut Fixture) {
     fixture.desktop.wait_for_history();
 }
 
-#[test]
-fn a_record_whose_link_has_ended_gets_a_second_one_only_with_a_new_link() {
-    let (refused, refusing) = fake_upload_server("503 Service Unavailable", "try later");
-    let (accepted, accepting) = fake_upload_server(
-        "200 OK",
-        r#"{"data":{"originalName":"capture.png","size":3,"link":"https://public.example/new","deleteLink":"","expiresAt":""}}"#,
-    );
-    let mut fixture = Fixture::with_config(|config| use_custom_uploader(config, refused));
+/// A capture that is still here, while the host has given up its link.
+fn capture_with_ended_link(fixture: &Fixture) -> HistoryEntry {
     let storage = fixture.open_storage();
     let mut ended = local_history_capture(fixture.directory.path(), &storage);
 
     storage.remove_history(ended.id).unwrap();
     ended.link = PREVIOUS_LINK.to_owned();
+    ended.delete_url = "https://public.example/delete/previous".to_owned();
     ended.uploaded_at = 1;
     ended.expires_at = "3 hours (host policy)".to_owned();
     ended.id = storage.insert_history(&ended).unwrap();
+    ended
+}
+
+#[test]
+fn a_record_whose_link_has_ended_gets_a_second_one_only_with_a_new_link() {
+    let (refused, refusing) = fake_upload_server("503 Service Unavailable", "try later");
+    let (accepted, accepting) = fake_upload_server("200 OK", NEW_LINK);
+    let mut fixture = Fixture::with_config(|config| use_custom_uploader(config, refused));
+    let storage = fixture.open_storage();
+    let ended = capture_with_ended_link(&fixture);
 
     // Once from the history, and once from the capture page.
     show_history(&mut fixture.desktop);
@@ -83,7 +87,10 @@ fn a_record_whose_link_has_ended_gets_a_second_one_only_with_a_new_link() {
     );
     assert_eq!(state.latest.receipt.link, PREVIOUS_LINK);
     assert!(state.failed_uploads.contains_key(&ended.id));
-    assert_eq!(storage.history_page(0, 25).unwrap(), [ended.clone()]);
+    assert_eq!(
+        storage.history_page(0, 25).unwrap(),
+        std::slice::from_ref(&ended)
+    );
 
     use_custom_uploader(&mut fixture.desktop.config, accepted);
     fixture.desktop.upload(CaptureTarget::Latest);
@@ -100,6 +107,46 @@ fn a_record_whose_link_has_ended_gets_a_second_one_only_with_a_new_link() {
         records.contains(&ended),
         "the first link keeps its record, with the way to delete it"
     );
+}
+
+/// The host may have the file now, and nobody may read only that its first link has ended.
+#[test]
+fn a_second_upload_without_an_answer_is_remembered_beside_the_first_link() {
+    let (endpoint, server) = silent_upload_server();
+    let mut fixture = Fixture::with_config(|config| use_custom_uploader(config, endpoint));
+    let ended = capture_with_ended_link(&fixture);
+
+    show_history(&mut fixture.desktop);
+    let token = row(&fixture.desktop, &ended).token;
+
+    fixture.desktop.upload(CaptureTarget::Row(token));
+    work_off(&mut fixture);
+    server.join().unwrap();
+
+    // The next start reads the same from the disk.
+    let storage = fixture.open_storage();
+    let records = storage.history_page(0, 25).unwrap();
+    let [unanswered, first] = records.as_slice() else {
+        panic!("there must be a record for every upload: {records:?}");
+    };
+
+    assert_eq!(first, &ended, "its links stay, with the way to delete it");
+    assert!(unanswered.is_unanswered());
+    assert_eq!(unanswered.local_path, ended.local_path);
+    assert!(row(&fixture.desktop, unanswered).is_unanswered);
+    assert_eq!(fixture.desktop.state.latest.receipt.entry_id, unanswered.id);
+
+    // Another attempt that gets its link settles the matter, and adds nothing.
+    let (endpoint, server) = fake_upload_server("200 OK", NEW_LINK);
+
+    use_custom_uploader(&mut fixture.desktop.config, endpoint);
+    fixture.desktop.upload(CaptureTarget::Latest);
+    work_off(&mut fixture);
+    server.join().unwrap();
+    let settled = storage.history_entry(unanswered.id).unwrap().unwrap();
+
+    assert_eq!(settled.link, "https://public.example/new");
+    assert_eq!(entry_count(&storage), 2);
 }
 
 fn show_previous_result(desktop: &mut Desktop) {
@@ -258,6 +305,41 @@ fn a_file_that_disappears_while_it_travels_is_not_offered_afterwards() {
         assert_eq!(record.len(), 1, "it is still the same record");
         assert_eq!(record[0].link, PREVIOUS_LINK);
         assert_eq!(record[0].local_path, original.local_path);
+    }
+}
+
+/// The list says nothing about it, because pictures behind a link are not shown.
+#[cfg(unix)]
+#[test]
+fn a_link_in_the_place_of_a_capture_gives_away_no_other_file() {
+    // Nobody listens there, so an attempt would end in another way.
+    let nowhere = "http://127.0.0.1:9/".to_owned();
+
+    for is_recorded in [true, false] {
+        let mut fixture =
+            Fixture::with_config(|config| use_custom_uploader(config, nowhere.clone()));
+        let entry = local_history_capture(fixture.directory.path(), &fixture.open_storage());
+        let secret = fixture.directory.path().join("secret.png");
+        let link = entry.local_path.clone();
+
+        fixture.finish_job(ProcessedUpload {
+            history_warning: (!is_recorded).then(|| UNSAVED.to_owned()),
+            ..processed(entry)
+        });
+        std::fs::write(&secret, "secret").unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        fixture.desktop.upload(CaptureTarget::Latest);
+        work_off(&mut fixture);
+        let receipt = &fixture.desktop.state.latest.receipt;
+
+        assert_eq!(
+            receipt.upload_failure,
+            Some(Failure::new(
+                FailureStage::Source,
+                format!("{link} is a link that leads out of its folder")
+            ))
+        );
     }
 }
 

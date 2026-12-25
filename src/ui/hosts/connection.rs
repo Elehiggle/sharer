@@ -4,8 +4,8 @@ use gpui_kit::SharedString;
 use sharer::{
     config::{AppConfig, ProviderCredentials},
     upload::{
-        LitterboxRetention, UploadTarget, UploaderKind, canonical_uploader_endpoint,
-        validate_upload_header,
+        LitterboxRetention, UploadTarget, UploaderKind, address_without_secrets,
+        canonical_uploader_endpoint, validate_upload_header,
     },
 };
 
@@ -224,11 +224,6 @@ impl HostField {
             Self::SulKey => stored("Find it in your s-ul account.", "s-ul"),
         }
     }
-
-    /// Whether the value is hidden like a password.
-    pub(super) const fn is_secret(self) -> bool {
-        !matches!(self, Self::Address | Self::HeaderName)
-    }
 }
 
 impl<'a> Connection<'a> {
@@ -276,6 +271,17 @@ impl<'a> Connection<'a> {
             USUAL_HEADER
         } else {
             self.value(field)
+        }
+    }
+
+    /// Whether the value of a field is hidden like a password.
+    ///
+    /// The address of a server can hold a password as well, or a key.
+    pub(super) fn is_secret(&self, field: HostField) -> bool {
+        match field {
+            HostField::Address => address_without_secrets(self.address) != self.address.trim(),
+            HostField::HeaderName => false,
+            _ => true,
         }
     }
 

@@ -3,6 +3,7 @@
 use std::{
     fs::File,
     io::{Cursor, ErrorKind, Read as _, Seek, SeekFrom, Write},
+    path::Path,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -11,9 +12,12 @@ use webp_animation::Decoder;
 
 use super::{
     Added, Ending, Finished, FrameWriter, Pace, RecordingCallbacks, RecordingSettings, cover,
-    duration_timestamp, ended_early, record, record_frames, webp::WebpWriter,
+    draft, duration_timestamp, ended_early, record, record_frames, record_in, webp::WebpWriter,
 };
-use sharer::config::{CaptureResolution, RecordingFormat};
+use sharer::{
+    capture::Canceled,
+    config::{CaptureResolution, RecordingFormat},
+};
 
 const TEST_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -102,7 +106,7 @@ fn budget_stop_preserves_frames_and_reports_the_limit() {
 }
 
 #[test]
-fn a_request_to_stop_keeps_every_frame_and_its_time() {
+fn a_request_to_stop_keeps_every_frame_before_it_and_its_time() {
     let writer = WebpWriter::new(Cursor::new(Vec::new()), (2, 2), TEST_MAX_BYTES).unwrap();
     let (sender, receiver) = mpsc::channel();
     let mut captures = 0;
@@ -115,7 +119,8 @@ fn a_request_to_stop_keeps_every_frame_and_its_time() {
             capture: || {
                 captures += 1;
 
-                if captures == 2 {
+                // What this one shows may have appeared after the request.
+                if captures == 3 {
                     sender.send(()).unwrap();
                 }
 
@@ -128,11 +133,42 @@ fn a_request_to_stop_keeps_every_frame_and_its_time() {
     let frames: Vec<_> = Decoder::new(&bytes).unwrap().into_iter().collect();
 
     assert!(matches!(animation.ending, Ending::Requested));
-    assert_eq!(captures, 2);
+    assert_eq!(captures, 3);
     assert_eq!(frames.len(), 2);
     assert_ne!(frames[0].data(), frames[1].data());
     assert_eq!(frames[0].timestamp(), 300);
-    assert_eq!(frames[1].timestamp(), 500);
+    assert_eq!(frames[1].timestamp(), 600);
+}
+
+/// Opening the screen and the encoder takes a while, and so can the first frame.
+#[test]
+fn a_recording_that_is_stopped_before_its_first_frame_is_canceled() {
+    for stops_during_capture in [false, true] {
+        let (sender, receiver) = mpsc::channel();
+        let mut captures = 0;
+
+        if !stops_during_capture {
+            sender.send(()).unwrap();
+        }
+
+        let result = record_frames(
+            Busy(0),
+            &receiver,
+            settings(),
+            RecordingCallbacks {
+                now: advancing_clock(),
+                capture: || {
+                    captures += 1;
+                    sender.send(()).unwrap();
+
+                    Ok(Some(frame(0)))
+                },
+            },
+        );
+
+        assert!(result.is_err_and(|error| error.is::<Canceled>()));
+        assert_eq!(captures, u32::from(stops_during_capture));
+    }
 }
 
 #[test]
@@ -341,8 +377,45 @@ fn a_full_drive_keeps_every_frame_before_it() {
         };
 
         assert_eq!(
-            ended_early(&error),
-            "The recording ended early: the drive for temporary files is full"
+            ended_early(&error, Path::new("Unsaved")),
+            "The recording ended early: no space is left on the drive with Unsaved"
+        );
+    }
+}
+
+/// The user has to make room there, and the captures can be on another drive.
+#[test]
+fn a_recording_that_fills_a_drive_names_its_own_folder_there() {
+    let profile = tempfile::tempdir().unwrap();
+    let [usable, blocked] = ["Unsaved", "file"].map(|name| profile.path().join(name));
+
+    std::fs::write(&blocked, "").unwrap();
+
+    for (folder, place) in [
+        (&usable, usable.clone()),
+        // Nothing can be written there, so the recording goes where the system has room for it.
+        (&blocked, std::env::temp_dir()),
+    ] {
+        let (_sender, receiver) = mpsc::channel();
+        let full = std::io::Error::from(ErrorKind::StorageFull);
+        let mut frames = [Ok(Some(frame(0))), Err(full)].into_iter();
+        let recorded = record_in(
+            folder,
+            (2, 2),
+            &receiver,
+            "a desktop",
+            settings(),
+            RecordingCallbacks {
+                now: advancing_clock(),
+                capture: || Ok(frames.next().unwrap()?),
+            },
+        )
+        .unwrap();
+        let warning = recorded.warning.unwrap();
+
+        assert!(
+            warning.ends_with(&format!("the drive with {}", place.display())),
+            "{warning}"
         );
     }
 }
@@ -464,6 +537,7 @@ fn a_video_shows_its_first_frame_in_the_lists() {
         let mut frames = [None, Some([200, 90, 30, 255]), Some([0, 0, 255, 255])].into_iter();
         let mut recording = record(
             Stub,
+            Path::new("Unsaved"),
             &receiver,
             "a desktop",
             RecordingSettings {
@@ -498,4 +572,44 @@ fn a_video_shows_its_first_frame_in_the_lists() {
             );
         }
     }
+}
+
+/// The computer is shut down before a slow drive has all of it.
+#[test]
+fn a_finished_recording_waits_for_the_next_start_until_it_is_saved() {
+    let profile = tempfile::tempdir().unwrap();
+    let folder = profile.path().join("Unsaved");
+    let (_sender, receiver) = mpsc::channel();
+    let mut number = 0;
+    let recorded = record_in(
+        &folder,
+        (2, 2),
+        &receiver,
+        "a desktop",
+        settings(),
+        RecordingCallbacks {
+            now: advancing_clock(),
+            capture: || {
+                number += 1;
+
+                Ok(Some(frame(number)))
+            },
+        },
+    )
+    .unwrap();
+    let length = recorded.payload.len();
+
+    drop(recorded);
+    let mut found = draft::recover(&folder);
+    let recording = found.first_mut().unwrap();
+
+    assert_eq!(recording.filename, "a desktop-recording.webp");
+    assert_eq!(recording.mime, "image/webp");
+    assert_eq!(recording.len(), length);
+
+    let captures = tempfile::tempdir().unwrap();
+    let saved = recording.save_generated_copy(captures.path()).unwrap();
+
+    assert_eq!(std::fs::metadata(saved).unwrap().len(), length);
+    assert!(draft::recover(&folder).is_empty(), "it is saved only once");
 }

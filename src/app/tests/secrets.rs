@@ -112,6 +112,7 @@ fn debug_output_of_questions_leaves_out_deletion_links() {
                 "image/png".to_owned(),
             )),
             capture: Some(Box::new(entry())),
+            options: Box::new(upload()),
         },
         ConfirmedAction::OpenLatestDeletionPage {
             name: "a.png".to_owned(),

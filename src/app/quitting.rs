@@ -40,11 +40,13 @@ impl Desktop {
     /// Behind an icon in the tray running work simply goes on, as it does after a shortcut.
     pub(crate) fn close_requested(&mut self) {
         self.finish_shortcut_recording();
-        self.state.confirmation = None;
 
         if self.state.work == Work::EncoderSetup {
             self.explain_encoder();
         } else if self.config.behavior.minimize_to_tray && self.state.tray_available {
+            // Whoever closes the window on a question does not want what it is about.
+            self.answer_confirmation(false);
+
             let preserve_draft = self.state.settings.dirty || self.state.wizard.visible;
 
             self.pending.introduction = !self.knows_tray();
@@ -163,6 +165,7 @@ impl Desktop {
     ///
     /// At the end of a session nobody can be asked any more, and nobody would get a link.
     /// The worker writes the file and its record, and this waits for it.
+    /// A finished recording that needs longer is saved at the next start.
     pub(super) fn finish_before_the_end(&mut self) {
         self.cancellation.abandon();
 
@@ -194,7 +197,7 @@ impl Desktop {
 
     /// Quit, or ask first about unsaved settings or captures without a file.
     pub(super) fn quit_unless_drafting(&mut self) {
-        if !self.state.held.is_empty() {
+        if self.state.held_in_memory().next().is_some() {
             self.request(Effect::ShowWindow);
 
             return self.ask_discard_held_and_quit();
@@ -260,7 +263,20 @@ impl Desktop {
 
             Some(Quitting::WhenDone) => {}
 
-            None => self.reveal_hidden_failure(),
+            // Now nothing would be lost any more if it does not open.
+            None if self.held.is_empty() && self.pending.saved_unseen.is_some() => {
+                self.pending.saved_unseen = None;
+                self.request(Effect::ShowWindow);
+            }
+
+            None => {
+                // A result with a file stays on the page until the next capture.
+                if self.state.latest.ended.is_some() {
+                    self.turn_to_left_behind();
+                }
+
+                self.reveal_hidden_failure();
+            }
         }
     }
 

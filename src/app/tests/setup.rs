@@ -557,6 +557,120 @@ fn a_first_setup_with_uploads_saves_captures_whatever_was_configured_before() {
     assert!(saved.behavior.save_captures);
 }
 
+/// `ShareR --init` can store another host while the review is on screen.
+#[test]
+fn uploads_that_were_agreed_to_go_to_the_host_of_the_review() {
+    let finished = |uploads| {
+        let mut config = connected_config();
+
+        config.behavior.auto_upload_captures = uploads;
+        config
+    };
+
+    // The very first setup, one that turns uploads on, and one that keeps them on.
+    for configured in [AppConfig::default(), finished(false), finished(true)] {
+        let mut fixture = fixture(configured);
+        let is_first = !fixture.desktop.config().behavior.onboarding_complete;
+
+        if !is_first {
+            fixture.desktop.restart_setup();
+        }
+
+        let shown = fixture.desktop.config().uploader_kind;
+
+        fixture.desktop.edit_wizard(|wizard| {
+            wizard.provider = Some(shown);
+            wizard.draft.behavior.auto_upload_captures = true;
+        });
+        fixture.desktop.continue_setup();
+        let reviewed = drafted_config(&fixture).unwrap();
+        let other = AppConfig {
+            uploader_kind: UploaderKind::Catbox,
+            ..fixture.saved_config()
+        };
+
+        other.save(&fixture.open_storage()).unwrap();
+        fixture.desktop.finish_setup();
+
+        assert!(!fixture.desktop.state.wizard.visible);
+        assert_eq!(fixture.saved_config(), reviewed);
+        assert_eq!(fixture.desktop.config(), &reviewed);
+    }
+}
+
+/// `ShareR --init` can also store another key for the host of the review.
+#[test]
+fn a_setup_that_keeps_its_host_keeps_a_newer_key_of_it() {
+    // With uploads of every capture, and with the same host only for the button.
+    for uploads in [true, false] {
+        let mut configured = connected_config();
+
+        // The address as somebody has typed it. `--init` stores it with a slash at the end.
+        configured.uploader_url = "https://uploads.example.test".to_owned();
+        configured.upload_header_endpoint = Some("https://uploads.example.test/".to_owned());
+        configured.behavior.auto_upload_captures = uploads;
+        let mut fixture = fixture(configured);
+        let mut newer = fixture.saved_config();
+
+        fixture.desktop.restart_setup();
+        fixture
+            .desktop
+            .edit_wizard(|wizard| wizard.provider = Some(UploaderKind::Custom));
+        fixture.desktop.continue_setup();
+        newer.uploader_url = "https://uploads.example.test/".to_owned();
+        newer.upload_header_value = "fake-newer-key".to_owned();
+        newer.save(&fixture.open_storage()).unwrap();
+        fixture.desktop.finish_setup();
+
+        assert!(!fixture.desktop.state.wizard.visible);
+        assert_eq!(fixture.saved_config(), newer);
+    }
+}
+
+/// The first setup suggests the host that it already knows, and `ShareR --init` may store another.
+#[test]
+fn a_host_that_was_chosen_for_the_button_is_stored_even_if_it_was_known_before() {
+    for chosen in [Some(UploaderKind::Uguu), None] {
+        let mut fixture = fixture(AppConfig::default());
+        let mut other = fixture.saved_config();
+
+        assert_eq!(fixture.desktop.config().uploader_kind, UploaderKind::Uguu);
+        other.uploader_kind = UploaderKind::Litterbox;
+        other.behavior.onboarding_complete = true;
+        other.behavior.auto_upload_captures = false;
+        other.save(&fixture.open_storage()).unwrap();
+        fixture
+            .desktop
+            .edit_wizard(|wizard| wizard.provider = chosen);
+        fixture.desktop.continue_setup();
+        fixture.desktop.finish_setup();
+        // Whoever has chosen none has nothing against the other one.
+        other.uploader_kind = chosen.unwrap_or(UploaderKind::Litterbox);
+
+        assert!(!fixture.desktop.state.wizard.visible);
+        assert_eq!(fixture.saved_config(), other);
+    }
+}
+
+/// The answer of the setup counts, even if it is the one that this process already knew.
+#[test]
+fn a_setup_without_uploads_leaves_them_off() {
+    let mut configured = connected_config();
+
+    configured.behavior.auto_upload_captures = false;
+    let mut fixture = fixture(configured);
+    let mut other = fixture.saved_config();
+
+    fixture.desktop.restart_setup();
+    other.uploader_kind = UploaderKind::Catbox;
+    other.behavior.auto_upload_captures = true;
+    other.save(&fixture.open_storage()).unwrap();
+    fixture.desktop.finish_setup();
+    other.behavior.auto_upload_captures = false;
+
+    assert_eq!(fixture.saved_config(), other);
+}
+
 #[test]
 fn first_run_local_only_exit_ignores_invalid_wizard_inputs() {
     let mut fixture =

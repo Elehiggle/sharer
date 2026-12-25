@@ -28,6 +28,8 @@ const ACCESS_REQUIRED: &str = "Allow ShareR under Privacy & Security, Screen Rec
 pub(super) const WORKER_STOPPED: &str = "The background worker has stopped. Restart ShareR.";
 /// The button has named another host than the one that would get the file now.
 pub(super) const HOST_CHANGED: &str = "The upload host has changed. Start the upload again.";
+/// Somebody has agreed to an upload that would be another one now.
+const OPTIONS_CHANGED: &str = "The upload settings have changed. Start the upload again.";
 
 /// A whole-screen capture, taken once the window has left the screen.
 ///
@@ -242,10 +244,28 @@ impl Desktop {
             return;
         }
 
-        match upload_options(&self.config) {
-            Ok(options) => self.send_upload(source, options),
-            Err(error) => self.fail(FailureStage::Settings, &format!("{error:#}")),
+        if let Some(options) = self.current_upload_options() {
+            self.send_upload(source, options);
         }
+    }
+
+    /// Upload what the user has agreed to, but only in the same way.
+    ///
+    /// The settings can change while a question is open.
+    /// Another address can belong to the same host, so the name that was shown decides nothing.
+    pub(super) fn upload_agreed(&mut self, source: JobSource, agreed: &UploadOptions) {
+        if upload_options(&self.config).is_ok_and(|options| options == *agreed) {
+            self.queue_upload(source);
+        } else {
+            self.notify(NoticeArea::Application, OPTIONS_CHANGED, true);
+        }
+    }
+
+    /// How an upload goes out right now. Whoever gets nothing has been told what is missing.
+    pub(super) fn current_upload_options(&mut self) -> Option<UploadOptions> {
+        upload_options(&self.config)
+            .map_err(|error| self.fail(FailureStage::Settings, &format!("{error:#}")))
+            .ok()
     }
 
     /// Send an upload whose options were already validated.
@@ -295,6 +315,7 @@ impl Desktop {
     ///
     /// The user has already decided, so nothing that came up meanwhile may hold it back.
     pub(super) fn send_capture(&mut self, job: Job) {
+        self.pending.owed = None;
         self.begin_attempt();
         self.capture_host = job.host();
         self.state.job_file = job.source.file();
@@ -365,7 +386,7 @@ pub(super) fn capture_upload_options(config: &AppConfig) -> Result<Option<Upload
     Ok(None)
 }
 
-pub(super) fn upload_options(config: &AppConfig) -> Result<UploadOptions> {
+pub(crate) fn upload_options(config: &AppConfig) -> Result<UploadOptions> {
     validate_lifetime(config.lifetime_seconds)?;
 
     Ok(UploadOptions {

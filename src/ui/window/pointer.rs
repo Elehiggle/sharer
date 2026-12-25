@@ -19,7 +19,7 @@ const HAS_NO_EVENT: bool = cfg!(all(target_os = "windows", not(test)));
 const OUTSIDE: Point<Pixels> = point(px(-1000.), px(-1000.));
 
 /// Belongs into every frame of a window. It takes no room.
-pub(super) fn follow_exit(desktop: &Entity<Desktop>) -> impl IntoElement {
+pub(in crate::ui) fn follow_exit(desktop: &Entity<Desktop>) -> impl IntoElement {
     let desktop = desktop.clone();
 
     canvas(

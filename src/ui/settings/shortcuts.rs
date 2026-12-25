@@ -47,7 +47,7 @@ use crate::{
             setting::{Control as _, SettingRow, explanation, setting_group},
             spoken::Spoken as _,
         },
-        words::{self, TRAY},
+        words::{self, TRAY, by_system},
     },
 };
 
@@ -59,8 +59,10 @@ const COMMAND: Rems = rems(20.);
 const NO_KEYS: &str = "This desktop keeps shortcuts to itself. To capture from any app, add these \
                        commands in its keyboard settings.";
 
-const HOW_TO_RECORD: &str =
-    "Press the new keys. Backspace removes the shortcut, Esc keeps the old one.";
+const HOW_TO_RECORD: &str = by_system(
+    "Press the new keys. Delete removes the shortcut, Esc keeps the old one.",
+    "Press the new keys. Backspace removes the shortcut, Esc keeps the old one.",
+);
 
 /// What a field shows.
 struct Field {
@@ -586,7 +588,7 @@ mod tests {
         assert_eq!(held_keys(Modifiers::empty()), "");
         assert_eq!(
             held_keys(Modifiers::ALT | Modifiers::CONTROL | Modifiers::SHIFT),
-            "Ctrl+Shift+Alt"
+            by_system("Ctrl+Shift+Option", "Ctrl+Shift+Alt")
         );
     }
 }

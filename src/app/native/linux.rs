@@ -21,6 +21,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
+use clap::ValueEnum as _;
 use gpui_kit::{
     App, Application, AsyncApp, Bounds, Decorations, GraphicalEnvironment, Pixels, PlatformDisplay,
     Point, QuitMode, Window, WindowBounds, WindowDecorations, WindowHandle, WindowKind,
@@ -50,12 +51,19 @@ use x11rb::{
 };
 
 use super::{OverlayPlacement, PhysicalBounds, match_displays};
-use crate::{app::state::Abilities, cli::RendererPreference, ui::selection::RegionOverlay};
+use crate::{
+    app::state::Abilities,
+    cli::{RendererPreference, Task},
+    ui::selection::RegionOverlay,
+};
 
 pub(super) use self::legibility::legibility;
 pub(in crate::app) use self::{
-    frame::RecordingFrame, keyboard::KeyboardWatch, legibility::watch_legibility,
-    message::show_message, opening::open_with_default_program,
+    frame::RecordingFrame,
+    keyboard::{KeyboardWatch, held_key},
+    legibility::watch_legibility,
+    message::show_message,
+    opening::open_with_default_program,
 };
 
 /// Mesa's software drivers can be selected before the first driver is loaded.
@@ -96,7 +104,7 @@ const EVERY_DESKTOP: u32 = u32::MAX;
 pub(in crate::app) fn application(renderer: RendererPreference) -> Result<Application> {
     if renderer == RendererPreference::Software && !draws_in_software() {
         // Only returns when the program could not be replaced.
-        let error = software_rendering_command(|_| true)?.exec();
+        let error = software_rendering_command(std::env::args_os().skip(1))?.exec();
 
         return Err(error).context("failed to restart with the software renderer");
     }
@@ -117,16 +125,15 @@ fn draws_in_software() -> bool {
     std::env::var_os(SOFTWARE_MARKER).is_some()
 }
 
-/// The command line with an environment that only offers Mesa's software drivers.
+/// This program with an environment that only offers Mesa's software drivers.
 ///
 /// gpui has no switch of its own, and the driver loaders read the environment only once.
 /// The process therefore replaces itself before any driver is loaded.
-fn software_rendering_command(keeps: impl Fn(&OsString) -> bool) -> Result<Command> {
+fn software_rendering_command(arguments: impl IntoIterator<Item = OsString>) -> Result<Command> {
     let program = std::env::current_exe().context("failed to locate the running program")?;
-    let mut arguments = std::env::args_os();
     let mut command = Command::new(program);
 
-    if let Some(name) = arguments.next() {
+    if let Some(name) = std::env::args_os().next() {
         command.arg0(name);
     }
 
@@ -137,7 +144,7 @@ fn software_rendering_command(keeps: impl Fn(&OsString) -> bool) -> Result<Comma
     let [driver_files, driver_files_before, library, marker] = SOFTWARE_ENVIRONMENT;
 
     command
-        .args(arguments.filter(keeps))
+        .args(arguments)
         .env(driver_files, &driver)
         .env(driver_files_before, &driver)
         .env(library, "1")
@@ -176,19 +183,52 @@ fn software_driver_rank(path: &Path) -> Option<u8> {
     })
 }
 
-/// Start again with the software driver, if this program does not run with it already.
-///
-/// Returns only when that is not possible, or when it would change nothing.
-/// The next attempt always shows its window, because somebody has just asked for one.
-pub(in crate::app) fn retry_in_software() {
-    if draws_in_software() {
-        return;
-    }
+/// Whether another start may open the window that this one cannot open.
+pub(in crate::app) fn can_retry_in_software(renderer: RendererPreference) -> bool {
+    renderer == RendererPreference::Auto && !draws_in_software()
+}
 
-    if let Ok(mut command) = software_rendering_command(|argument| argument != "--background") {
+/// Start again with the software driver.
+///
+/// Returns only when that is not possible.
+/// It begins with the action that is `owed`.
+pub(in crate::app) fn retry_in_software(owed: Option<Task>) {
+    let arguments = arguments_of_retry(std::env::args_os().skip(1), owed);
+
+    if let Ok(mut command) = software_rendering_command(arguments) {
         // The process keeps running this program if it cannot be replaced.
         let _ = command.exec();
     }
+}
+
+/// What to start with once more after no window could open.
+///
+/// The next attempt shows its window, because somebody has just asked for one.
+/// Only an action that has not happened yet comes before that, also if another start wants it.
+/// The clipboard has something else by now, and nobody wants that uploaded as well.
+fn arguments_of_retry(
+    arguments: impl IntoIterator<Item = OsString>,
+    owed: Option<Task>,
+) -> Vec<OsString> {
+    let mut arguments = arguments.into_iter();
+    let mut kept = owed
+        .and_then(|task| task.to_possible_value())
+        .map(|task| format!("--start={}", task.get_name()).into())
+        .into_iter()
+        .collect::<Vec<_>>();
+
+    while let Some(argument) = arguments.next() {
+        if argument == "--start" {
+            // The action itself comes next.
+            arguments.next();
+        } else if argument != "--background"
+            && !argument.as_encoded_bytes().starts_with(b"--start=")
+        {
+            kept.push(argument);
+        }
+    }
+
+    kept
 }
 
 /// What the display server lets a program do.

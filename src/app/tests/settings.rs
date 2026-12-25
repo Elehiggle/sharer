@@ -12,6 +12,7 @@ use sharer::{
         AppConfig, CaptureNameMode, HistoryView, RecordingFormat, SettingsMode, TrayClickAction,
     },
     history::HistoryEntry,
+    presentation::by_system,
     upload::{LitterboxRetention, UploaderKind},
 };
 
@@ -147,7 +148,10 @@ fn recorded_shortcuts_accept_print_screen_and_stay_a_draft() {
     assert_eq!(desktop.state.settings.draft.shortcuts.clipboard, "alt+V");
     assert_eq!(
         desktop.state.settings.recording_hint,
-        "Alt+V will no longer reach other apps."
+        by_system(
+            "Option+V will no longer reach other apps.",
+            "Alt+V will no longer reach other apps."
+        )
     );
     assert_eq!(
         desktop.state.settings.draft.shortcuts.region,
@@ -1005,7 +1009,7 @@ fn a_missing_drive_is_named_instead_of_the_refusal() {
 /// `ShareR --init` works beside the running app, which shows the new host after its next start.
 #[test]
 fn nothing_that_is_saved_takes_back_what_another_process_has_stored() {
-    let mut fixture = Fixture::new();
+    let mut fixture = Fixture::with_config(|config| config.behavior.auto_upload_captures = true);
     let storage = fixture.open_storage();
     let mut stored = fixture.saved_config();
 
@@ -1015,18 +1019,45 @@ fn nothing_that_is_saved_takes_back_what_another_process_has_stored() {
 
     fixture.desktop.set_history_view(HistoryView::Pictures);
     fixture.desktop.set_settings_mode(SettingsMode::Advanced);
-    fixture.desktop.upload_new_captures(true);
+    fixture.desktop.upload_new_captures(false);
     fixture
         .desktop
         .edit_settings(|draft| draft.recording_fps = 24);
     fixture.desktop.save_settings();
     stored.history_view = HistoryView::Pictures;
     stored.settings_mode = SettingsMode::Advanced;
-    stored.behavior.auto_upload_captures = true;
+    stored.behavior.auto_upload_captures = false;
     stored.recording_fps = 24;
 
     assert!(!fixture.desktop.state.settings.dirty);
     assert_eq!(fixture.saved_config(), stored);
+}
+
+/// The switch names the host of the running app, and so the next start has to use the same one.
+#[test]
+fn uploads_that_are_turned_on_go_to_the_host_that_was_shown() {
+    let turn_on: [fn(&mut Desktop); 2] = [
+        |desktop| desktop.upload_new_captures(true),
+        |desktop| {
+            desktop.edit_settings(|draft| draft.behavior.auto_upload_captures = true);
+            desktop.save_settings();
+        },
+    ];
+
+    for turn_on in turn_on {
+        let mut fixture = Fixture::new();
+        let mut stored = fixture.saved_config();
+        let shown = fixture.desktop.config().uploader_kind;
+
+        stored.uploader_kind = UploaderKind::Imgur;
+        stored.uploader_credentials.imgur = "fake-imgur-id".to_owned();
+        stored.save(&fixture.open_storage()).unwrap();
+        turn_on(&mut fixture.desktop);
+        stored.uploader_kind = shown;
+        stored.behavior.auto_upload_captures = true;
+
+        assert_eq!(fixture.saved_config(), stored);
+    }
 }
 
 /// Setup leaves the address of a header that was typed and removed again.

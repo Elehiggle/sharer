@@ -9,11 +9,11 @@ use std::{
 use gpui_kit::{TestAppContext, test::TestWindowExt as _};
 use sharer::{
     history::{HistoryEntry, HistoryFilter},
-    presentation::by_system,
+    presentation::{COMPUTER, by_system},
     upload::{UploadPayload, UploaderKind},
 };
 
-use super::harness::{LINK, TestApp, recording, uploading};
+use super::harness::{LINK, TestApp, plain_shortcuts, recording, uploading};
 use crate::{
     app::{
         desktop::{Desktop, DesktopEvent},
@@ -39,6 +39,7 @@ const FOCUS_SETTLES: Duration = Duration::from_millis(250);
 fn listening(cx: &mut TestAppContext) -> TestApp<'_> {
     let mut app = TestApp::open_with(cx, |config| {
         config.uploader_kind = UploaderKind::Uguu;
+        plain_shortcuts(config);
     });
 
     app.wait(INTRODUCTION);
@@ -112,7 +113,7 @@ fn a_recording_tells_what_stops_it(cx: &mut TestAppContext) {
     let mut app = listening(cx);
 
     work(&mut app, recording());
-    politely(&mut app, "Recording. Ctrl+Shift+PrtSc stops it.");
+    politely(&mut app, "Recording. Ctrl+Shift+F9 stops it.");
 
     // Another program has the keys.
     work(&mut app, Work::Idle);
@@ -150,15 +151,15 @@ fn the_hidden_window_tells_that_a_recording_runs(cx: &mut TestAppContext) {
     assert_eq!(said(&mut app), None);
 
     app.with(tell_of_recording);
-    assert!(app.tells_screen_reader("Recording. Ctrl+Shift+PrtSc stops it."));
-    politely(&mut app, "Recording. Ctrl+Shift+PrtSc stops it.");
+    assert!(app.tells_screen_reader("Recording. Ctrl+Shift+F9 stops it."));
+    politely(&mut app, "Recording. Ctrl+Shift+F9 stops it.");
 
     // The window says how it ends, and nothing twice.
     app.change(|desktop| {
         desktop.window_shown();
         finish_capture(desktop, None, "");
     });
-    politely(&mut app, "Saved on this PC. region.png");
+    politely(&mut app, &format!("Saved on this {COMPUTER}. region.png"));
 }
 
 #[gpui_kit::test]
@@ -166,14 +167,20 @@ fn every_saved_capture_is_told(cx: &mut TestAppContext) {
     let mut app = listening(cx);
 
     app.change(|desktop| finish_capture(desktop, Some(Copied::Image), ""));
-    politely(&mut app, "Saved on this PC. region.png. Image copied");
+    politely(
+        &mut app,
+        &format!("Saved on this {COMPUTER}. region.png. Image copied"),
+    );
 
     // A second one has the same words, and they are news again.
     app.change(|desktop| {
         finish_capture(desktop, Some(Copied::Image), "");
         desktop.state.latest.receipt.local_path = "other.png".to_owned();
     });
-    politely(&mut app, "Saved on this PC. other.png. Image copied");
+    politely(
+        &mut app,
+        &format!("Saved on this {COMPUTER}. other.png. Image copied"),
+    );
 }
 
 #[gpui_kit::test]
@@ -238,7 +245,10 @@ fn the_draft_tells_its_changes_and_its_keys(cx: &mut TestAppContext) {
     app.click("shortcut-region");
     politely(
         &mut app,
-        "Press the new keys. Backspace removes the shortcut, Esc keeps the old one.",
+        by_system(
+            "Press the new keys. Delete removes the shortcut, Esc keeps the old one.",
+            "Press the new keys. Backspace removes the shortcut, Esc keeps the old one.",
+        ),
     );
     app.press("a");
 
@@ -278,20 +288,20 @@ fn a_new_window_repeats_nothing_but_what_needs_attention(cx: &mut TestAppContext
 #[gpui_kit::test]
 fn the_result_of_a_capture_waits_for_the_window(cx: &mut TestAppContext) {
     let mut app = listening(cx);
-    let result = "Saved on this PC. region.png. Image copied";
+    let result = format!("Saved on this {COMPUTER}. region.png. Image copied");
 
     // On most desktops it is the same window.
     app.change(Desktop::window_hidden);
     app.change(|desktop| finish_capture(desktop, Some(Copied::Image), ""));
     assert_eq!(said(&mut app), None);
     app.change(Desktop::window_shown);
-    politely(&mut app, result);
+    politely(&mut app, &result);
 
     // Elsewhere it is a new one.
     app.hide_during(|desktop| finish_capture(desktop, Some(Copied::Image), ""));
     assert_eq!(said(&mut app), None);
     app.wait(INTRODUCTION);
-    politely(&mut app, result);
+    politely(&mut app, &result);
 }
 
 /// The capture was saved before, so its place alone would be no answer.
@@ -306,7 +316,10 @@ fn a_canceled_upload_is_confirmed(cx: &mut TestAppContext) {
 
     // One that belongs to the capture.
     app.change(finish_canceled_upload);
-    politely(&mut app, "Upload canceled. Saved on this PC. region.png");
+    politely(
+        &mut app,
+        &format!("Upload canceled. Saved on this {COMPUTER}. region.png"),
+    );
 }
 
 /// What stands on the page again is not news, and sounds as if it was about the question.
